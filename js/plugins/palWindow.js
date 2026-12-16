@@ -860,17 +860,31 @@
         const fy = y;
         bitmap.blt(faceImg, 0, 0, faceImg.width, faceImg.height, fx, fy, faceImg.width * scale, faceImg.height * scale);
 
-        // HP
-        const hpStr = (Math.floor(actor.hp) < 100 ? " " : "") + Math.floor(actor.hp) + "/" + Math.floor(actor.mhp);
-        // MP
-        const mpStr = (Math.floor(actor.mp) < 100 ? " " : "") + Math.floor(actor.mp) + "/" + Math.floor(actor.mmp);
+        // 原版 PAL_PlayerInfoBox（PAL_CLASSIC 分支）：HP/MP 都是 4 位右对齐的
+        // 独立数字域，不是一条 "当前/最大" 字符串。位置以信息框左上角为原点：
+        //   HP 当前 (26,5)  最大 (47,8)  斜杠 (49,6)
+        //   MP 当前 (26,21) 最大 (47,24) 斜杠 (49,22)
+        // 4 位域用前导空格补位，drawDigits 会跳过空格，于是实际数字按原版右对齐。
+        // 之前工程用 (34,10)/(34,25) 画整串，数字整体右移且比斜杠更宽，导致
+        // 状态字 "眠" 会盖住当前血量；这不是原版布局。见 palStatusEffect 状态字。
+        const boxX = x + 2 * scale;
+        const boxY = y + 3 * scale;
+        const numField = v => String(Math.max(0, Math.floor(v))).slice(-4).padStart(4, " ");
+        const drawSlash = (sx, sy) => {
+            const img = ImageManager.loadSystem("Data939");
+            if (img && img.isReady()) {
+                bitmap.blt(img, 0, 0, img.width, img.height, sx, sy, img.width * scale, img.height * scale);
+            }
+        };
 
-        const numX = x + 34 * scale;
-        const hpY = y + 10 * scale;
-        const mpY = y + 25 * scale;
+        // 顺序同原版：先斜杠，再最大，再当前。
+        drawSlash(boxX + 49 * scale, boxY + 6 * scale);
+        this.drawDigits(bitmap, numField(actor.mhp), boxX + 47 * scale, boxY + 8 * scale, scale, 919);
+        this.drawDigits(bitmap, numField(actor.hp), boxX + 26 * scale, boxY + 5 * scale, scale, 919);
 
-        this.drawDigits(bitmap, hpStr, numX, hpY, scale, 919); // yellow
-        this.drawDigits(bitmap, mpStr, numX, mpY, scale, 956); // green
+        drawSlash(boxX + 49 * scale, boxY + 22 * scale);
+        this.drawDigits(bitmap, numField(actor.mmp), boxX + 47 * scale, boxY + 24 * scale, scale, 956);
+        this.drawDigits(bitmap, numField(actor.mp), boxX + 26 * scale, boxY + 21 * scale, scale, 956);
     };
 
     Window_PaladinPartyStatus.prototype.drawDigits = function (bitmap, str, x, y, scale, baseDataId) {

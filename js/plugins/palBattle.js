@@ -45,6 +45,8 @@
             sprite.scale.y = 3;
             sprite.x = data.x;
             sprite.y = data.y;
+            // 初始隐藏；之后由 updateButtonStates 跟随左下头像栏显隐。
+            sprite.visible = false;
             this.addChild(sprite);
             this._buttonSprites.push(sprite);
         }
@@ -145,10 +147,20 @@
     };
 
     Window_ActorCommand.prototype.updateButtonStates = function () {
-        if (!this.visible || !this.active) return;
+        // 四个按钮是独立 Sprite，不会继承 Window.close() 的 openness 变化。
+        // 战斗执行/结束阶段左下头像栏会隐藏；头像栏不可见时这四个按钮也必须隐藏，
+        // 否则会留在画面上盖住战斗动作与胜利/失败演出。
+        const scene = SceneManager._scene;
+        const status = scene && scene._statusWindow;
+        const facesVisible = !!(status && status.visible);
+        const showButtons = !!(this.visible && this._actor && facesVisible &&
+            BattleManager.isInputting() &&
+            !$gameMessage.isBusy() && !BattleManager.isBattleEnd());
 
         for (let i = 0; i < 4; i++) {
             const sprite = this._buttonSprites[i];
+            sprite.visible = showButtons;
+            if (!showButtons) continue;
             const isValid = this.isCommandEnabled(i);
 
             if (i === this.index()) {

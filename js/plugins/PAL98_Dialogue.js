@@ -121,19 +121,61 @@
     const PAL_TEXT_COLOR = String(params['BodyColor'] || '#ffffff');
     const PAL_SHADOW_X = Number(params['ShadowOffsetX'] || 3);
     const PAL_SHADOW_Y = Number(params['ShadowOffsetY'] || 3);
-    const PAL_FACE_SCALE = Number(params['FaceScale'] || 3.0);
-    const PAL_TOP_MX = Number(params['TopFaceX'] || -66);
-    const PAL_TOP_MY = Number(params['TopFaceY'] || -66);
-    const PAL_BOT_MX = Number(params['BottomFaceX'] || -66);
-    const PAL_BOT_MY = Number(params['BottomFaceY'] || -66);
-    const PAL_TOP_TEXT_X = Number(params['TopTextX'] || -132);
-    const PAL_TOP_TEXT_Y = Number(params['TopTextY'] || 0);
-    const PAL_BOT_TEXT_X = Number(params['BottomTextX'] || 0);
-    const PAL_BOT_TEXT_Y = Number(params['BottomTextY'] || 66);
     // 每页最多显示行数（不含名字行）
     const PAL_MAX_LINES = 4;
-    // 名字行到正文的间距
-    const PAL_NAME_BODY_GAP = 0;
+    // 原版逻辑是 320×200 屏幕（sdlpal text.c）。本工程画面是 320×200×3，
+    // 对话框直接按这个比例铺满整个画面；不再用旧版那组偏移参数猜坐标。
+    const PAL_DIALOG_SCALE = () => Graphics.width / 320;
+    // 原版 text.c 中 PAL_StartDialogWithOffset 的绝对坐标：
+    // 上方有脸：名字(80,8) 正文(96,26)；无脸：名字(12,8) 正文(44,26)
+    // 下方有脸：名字(4,108) 正文(20,126)；无脸：名字(12,108) 正文(44,126)
+    const PAL_DIALOG_LAYOUT = {
+        upperFace: { nameX: 80, nameY: 8, textX: 96, textY: 26 },
+        upperNoFace: { nameX: 12, nameY: 8, textX: 44, textY: 26 },
+        lowerFace: { nameX: 4, nameY: 108, textX: 20, textY: 126 },
+        lowerNoFace: { nameX: 12, nameY: 108, textX: 44, textY: 126 }
+    };
+
+    // ===== 原版 RGM.MKF 脸谱编号 → 工程脸图 =====
+    // 原版对白指令（0x003C/0x003D）把 RGM.MKF 的块号直接放在操作数里。
+    // Steam 98 的 RGM.MKF 共 92 块，其中 0/20/78/79 为空；其余 88 块按
+    // 块号顺序排进 img/faces/Actor1..Actor11 的 4x2 格子（每张 8 个）。
+    // 角色默认头像也遵循同一顺序（例如李逍遥 1~10、赵灵儿 11~19、林月如 21~26）。
+    // 战斗脚本/队友濒死脚本的自动对白此前只设了位置，没把脸谱编号传给 Window_Message。
+    const PAL_FACE_EMPTY = new Set([0, 20, 78, 79]);
+    const PAL_FACE_INFO = [];
+    {
+        let slot = 0;
+        for (let faceId = 1; faceId <= 91; faceId++) {
+            if (PAL_FACE_EMPTY.has(faceId)) continue;
+            PAL_FACE_INFO[faceId] = {
+                faceId,
+                faceName: "Actor" + (Math.floor(slot / 8) + 1),
+                faceIndex: slot % 8,
+                slot
+            };
+            slot++;
+        }
+    }
+    window.Pal98Face = {
+        isEmpty: faceId => PAL_FACE_EMPTY.has(Number(faceId) || 0),
+        info(faceId) {
+            faceId = Number(faceId) || 0;
+            if (PAL_FACE_EMPTY.has(faceId)) return null;
+            return PAL_FACE_INFO[faceId] || null;
+        }
+    };
+
+    // 对白一打开就立刻显示人物头像，不能让第一次显示时才异步加载 Actor*.png，
+    // 否则开场长对白/自动对白的第一页会出现"有字无头像"或短暂卡顿。
+    const _SceneBootStart = Scene_Boot.prototype.start;
+    Scene_Boot.prototype.start = function () {
+        for (let i = 1; i <= 11; i++) {
+            // 只触发预载；实际使用仍由 Game_Message.faceName() 驱动。
+            ImageManager.loadFace("Actor" + i);
+        }
+        _SceneBootStart.call(this);
+    };
 
     // ===== 辅助：在 Bitmap 上绘制带阴影的文字（仙剑风格）=====
     // 先画黑色偏移阴影，再画主色文字
@@ -164,7 +206,7 @@
     const _WM_init = Window_Message.prototype.initialize;
     Window_Message.prototype.initialize = function (rect) {
         // 使用全屏区域
-        const fullRect = new Rectangle(0, 0, Graphics.boxWidth, Graphics.boxHeight);
+        const fullRect = new Rectangle(0, 0, Graphics.width, Graphics.height);
         _WM_init.call(this, fullRect);
         this.opacity = 0;
         this.backOpacity = 0;
@@ -177,6 +219,12 @@
         this._palNeedsRedraw = false;
         this._createPalFaceSprites();
         this._createPalMiddleScrollSprites();
+    };
+
+    // 原版是在整个 320×200 画面上直接绘制文字/头像，没有 MZ 窗口内边距。
+    // 对话框铺满画面时去掉 padding，坐标才能和 text.c 一一对应。
+    Window_Message.prototype.updatePadding = function () {
+        this.padding = 0;
     };
 
     // ---------- 创建头像精灵 ----------
@@ -223,8 +271,8 @@
         this._positionType = $gameMessage.positionType();
         this.x = 0;
         this.y = 0;
-        this.width = Graphics.boxWidth;
-        this.height = Graphics.boxHeight;
+        this.width = Graphics.width;
+        this.height = Graphics.height;
     };
 
     // ---------- updateBackground ----------
@@ -269,6 +317,8 @@
         this._positionType = $gameMessage.positionType();
         this._palActiveSide = (this._positionType === 0) ? 'top' :
             (this._positionType === 2) ? 'bottom' : 'middle';
+        this._palBodyTextX = undefined;
+        this._palBodyTextY = undefined;
 
         _WM_startMessage.call(this);
     };
@@ -325,7 +375,7 @@
             const centerW = (coords.textWidth || 200) + textPadding * 2;
 
             const totalW = lw + centerW + rw;
-            const startX = (Graphics.boxWidth - totalW) / 2;
+            const startX = (Graphics.width - totalW) / 2;
             // 卷轴垂直中心对齐到文字的垂直中心
             const startY = coords.textY + PAL_LINE_HEIGHT / 2 - (lImgH * scale) / 2;
 
@@ -357,12 +407,15 @@
         // 初始化最新文字坐标，供停顿图标使用
         this._palLastTextX = textState.x;
         this._palLastTextY = textState.y;
+        // newLineX / needsNewPage 共用本页正文起点
+        this._palBodyTextX = textState.x;
+        this._palBodyTextY = textState.y;
     };
 
     // ---------- 分区清除 ----------
     Window_Message.prototype._clearPalRegion = function (posType) {
-        const w = Graphics.boxWidth;
-        const h = Graphics.boxHeight;
+        const w = this.contents.width;
+        const h = this.contents.height;
         if (posType === 0) { // 上方：清除上半部分
             this.contents.clearRect(0, 0, w, h / 2);
             if (this._palFaceSprites.top) this._palFaceSprites.top.visible = false;
@@ -383,38 +436,29 @@
 
     // ---------- 计算名字和正文的坐标 ----------
     Window_Message.prototype._getPalTextCoords = function (posType) {
-        const faceW = ImageManager.faceWidth * PAL_FACE_SCALE;
-        const faceH = ImageManager.faceHeight * PAL_FACE_SCALE;
         const hasFace = $gameMessage.faceName() !== '';
-
-        // 计算正文比名字的缩进量
-        const textIndent = hasFace ? PAL_FONT_SIZE : PAL_FONT_SIZE * 2;
+        const k = PAL_DIALOG_SCALE();
 
         if (posType === 0) {
-            // 上方对话
-            // 名字：左上角，距顶部 PAL_TOP_MY
-            const nameX = hasFace ? PAL_TOP_TEXT_X + faceW : 0;
-            const nameY = PAL_TOP_TEXT_Y;
-            // 正文在名字下方，加入缩进
-            const textX = nameX + textIndent;
-            const textY = this._palSpeakerName
-                ? nameY + PAL_LINE_HEIGHT + PAL_NAME_BODY_GAP
-                : nameY;
-            return { nameX, nameY, textX, textY };
+            // text.c：kDialogUpper，posDialogTitle=(80,8)/(12,8)，
+            // posDialogText=(96,26)/(44,26)。
+            const L = hasFace ? PAL_DIALOG_LAYOUT.upperFace : PAL_DIALOG_LAYOUT.upperNoFace;
+            return {
+                nameX: L.nameX * k,
+                nameY: L.nameY * k,
+                textX: L.textX * k,
+                textY: L.textY * k
+            };
         } else if (posType === 2) {
-            // 下方对话
-            // 文字区域高度 = 名字行 + 正文行
-            const totalLines = PAL_MAX_LINES + (this._palSpeakerName ? 1 : 0);
-            const totalHeight = totalLines * PAL_LINE_HEIGHT + PAL_NAME_BODY_GAP;
-            // 名字行位置（从屏幕底部往上算）
-            const nameY = Graphics.boxHeight - PAL_BOT_TEXT_Y - totalHeight;
-            const nameX = PAL_BOT_TEXT_X;
-            // 正文在名字下方，加入缩进
-            const textY = this._palSpeakerName
-                ? nameY + PAL_LINE_HEIGHT + PAL_NAME_BODY_GAP
-                : nameY;
-            const textX = nameX + textIndent;
-            return { nameX, nameY, textX, textY };
+            // text.c：kDialogLower，posDialogTitle=(4,108)/(12,108)，
+            // posDialogText=(20,126)/(44,126)。
+            const L = hasFace ? PAL_DIALOG_LAYOUT.lowerFace : PAL_DIALOG_LAYOUT.lowerNoFace;
+            return {
+                nameX: L.nameX * k,
+                nameY: L.nameY * k,
+                textX: L.textX * k,
+                textY: L.textY * k
+            };
         } else {
             // 中间卷轴
             // 获取正文内容并计算宽度（假设中间文本只有一行，且无名字）
@@ -423,7 +467,7 @@
             const textWidth = textInfo.width || 200;
 
             // 文本和卷轴在屏幕中水平居中，Y坐标指定为大约 200 像素
-            const textX = (Graphics.boxWidth - textWidth) / 2;
+            const textX = (Graphics.width - textWidth) / 2;
             const textY = 160;
 
             return { nameX: 0, nameY: 0, textX, textY, textWidth };
@@ -464,20 +508,21 @@
             const cols = 4;
             const fx = (faceIndex % cols) * faceW;
             const fy = Math.floor(faceIndex / cols) * faceH;
+            const k = PAL_DIALOG_SCALE();
             sprite.bitmap = bitmap;
             sprite.setFrame(fx, fy, faceW, faceH);
-            sprite.scale.x = PAL_FACE_SCALE;
-            sprite.scale.y = PAL_FACE_SCALE;
+            sprite.scale.x = k;
+            sprite.scale.y = k;
             sprite.visible = true;
 
             if (posType === 0) {
-                // 上方：头像在左上角
-                sprite.x = PAL_TOP_MX;
-                sprite.y = PAL_TOP_MY;
+                // 原版：脸中心在 (48,55)，精灵帧是 144×144 的居中脸图。
+                sprite.x = (48 - faceW / 2) * k;
+                sprite.y = (55 - faceH / 2) * k;
             } else if (posType === 2) {
-                // 下方：头像在右下角
-                sprite.x = Graphics.boxWidth - faceW * PAL_FACE_SCALE - PAL_BOT_MX;
-                sprite.y = Graphics.boxHeight - faceH * PAL_FACE_SCALE - PAL_BOT_MY;
+                // 原版：下方脸中心在 (270,144)。
+                sprite.x = (270 - faceW / 2) * k;
+                sprite.y = (144 - faceH / 2) * k;
             }
         };
 
@@ -576,8 +621,11 @@
     // ---------- needsNewPage：基于实际内容位置判断是否需要翻页 ----------
     Window_Message.prototype.needsNewPage = function (textState) {
         if (this.isEndOfText(textState)) return false;
-        // 当前行的底部超出内容区则翻页
-        return textState.y + textState.height > this.contents.height;
+        // 原版 PAL_ShowDialogText：nCurrentDialogLine > 3 即翻页。
+        // 名字行是独立的 posDialogTitle，不计入 4 行正文。
+        const top = this._palBodyTextY !== undefined ? this._palBodyTextY :
+            this._getPalTextCoords(this._positionType).textY;
+        return textState.y + textState.height > top + PAL_MAX_LINES * PAL_LINE_HEIGHT;
     };
 
     // ---------- terminateMessage：清理 ----------
@@ -677,15 +725,16 @@
     Window_Message.prototype.newLineX = function (textState) {
         const pos = this._positionType;
         const hasFace = $gameMessage.faceName() !== '';
-        const textIndent = hasFace ? PAL_FONT_SIZE : PAL_FONT_SIZE * 2;
-
+        const k = PAL_DIALOG_SCALE();
         if (pos === 0) {
-            const baseNameX = hasFace ? PAL_TOP_TEXT_X + ImageManager.faceWidth * PAL_FACE_SCALE : PAL_TOP_TEXT_X;
-            return baseNameX + textIndent;
+            return (hasFace ? PAL_DIALOG_LAYOUT.upperFace.textX :
+                PAL_DIALOG_LAYOUT.upperNoFace.textX) * k;
         } else if (pos === 2) {
-            return PAL_BOT_TEXT_X + textIndent;
+            return (hasFace ? PAL_DIALOG_LAYOUT.lowerFace.textX :
+                PAL_DIALOG_LAYOUT.lowerNoFace.textX) * k;
         } else {
-            return PAL_TOP_MX + textIndent;
+            return this._palBodyTextX !== undefined ? this._palBodyTextX :
+                this._getPalTextCoords(pos).textX;
         }
     };
 

@@ -228,10 +228,11 @@
                 // 原版那排单行框（battle.c:1268-1270）对应的是**隐藏经验**涨属性，
                 // 与升级涨属性是两套机制（用户截图里升级那帧确实没有单行框）。
                 msgs.push({ slot: "levelup", name: q.name, rows: levelUpRows(q) });
-            } else {
-                // 没升级但属性变了 = 相当于原版的隐藏经验涨属性 → 单行框
+            }
+            if (q.hiddenGrowth || q.cur.level === q.pre.level) {
+                const growth = q.hiddenGrowth || q;
                 for (const [label, key] of ATTR_ROWS) {
-                    const d = (q.cur[key] || 0) - (q.pre[key] || 0);
+                    const d = (growth.cur[key] || 0) - (growth.pre[key] || 0);
                     if (d > 0) msgs.push({ text: q.name + label + "提升", digit: d, slot: "attr" });
                 }
             }
@@ -771,7 +772,7 @@
     // --------------------------------------------------------------------------
     // RMMZ 原生 isBusy 只统计 MZ 动画与"位移中"，统计不到本工程的
     // ①伤害飘字（_damages 存活 ~0.4s）②动作序列尾部等待（_palSeq）
-    // ③敌人死亡渐隐（_palDeathAt，~0.6s）——于是最后一击的伤害动画没播完、
+    // ③敌人死亡渐隐（_palDeathAt，12×6×16ms）——于是最后一击的伤害动画没播完、
     // 飘字还在往上飘，胜利面板就弹出来了。这里在"即将分出胜负"的当口先核对一遍：
     // 画面上还有没演完的，就下一帧再判。
     //=============================================================================
@@ -783,8 +784,8 @@
             if (sp._damages && sp._damages.length > 0) return true;   // 伤害飘字未飘完
             if (window.PalBattleAnim && PalBattleAnim.isBusy(sp)) return true; // 动作序列未播完
             const b = sp._battler;
-            if (b && b.isDead && b.isDead() &&
-                sp._palDeathAt && sp.opacity > 0) return true;        // 死亡渐隐未结束
+            if (sp._enemy && b?.isDead() &&
+                (!sp._palDeathAt || sp.opacity > 0)) return true;   // 等待渐隐启动并结束
         }
         return false;
     };
@@ -852,6 +853,7 @@
         };
     }
 
+    PalBattleVictory.snapshotParams = snapshotParams;
     const _changeExp = Game_Actor.prototype.changeExp;
     Game_Actor.prototype.changeExp = function (exp, show) {
         const inVictory = BattleManager._palVictoryPending;

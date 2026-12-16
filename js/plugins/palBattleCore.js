@@ -7,6 +7,12 @@
  * @desc 默认战斗背景图（img/battlebacks1 下的文件名，不含扩展名）。地图未指定背景时使用。
  * @default Fbp_10-1
  *
+ * @param classicRole6
+ * @text 盖罗娇使用 PAL98 原版规则
+ * @type boolean
+ * @desc 默认使用原版固定装备和合体技「爆炸」。关闭后沿用续传职业换装规则和「天女散花」。
+ * @default true
+ *
  * @param poisonRate
  * @type number
  * @min 1
@@ -69,6 +75,7 @@
 (() => {
     const PalBattleCore = (window.PalBattleCore = {});
     const PLUGIN_PARAMS = PluginManager.parameters("palBattleCore");
+    PalBattleCore.classicRole6 = PLUGIN_PARAMS.classicRole6 !== "false";
     const DEFAULT_BATTLEBACK = String(PLUGIN_PARAMS.defaultBattleback || "Fbp_10-1");
     const POISON_RATE = Number(PLUGIN_PARAMS.poisonRate || 16);
     const SEAL_STATE_ID = 6; // 咒封（沉默）
@@ -98,6 +105,92 @@
     PalBattleCore.enemyMeta = function (battler) {
         if (!battler || !battler.enemy || !battler.enemy()) return null;
         return PalBattleCore.parseMeta(battler.enemy());
+    };
+
+    //=============================================================================
+    // 敌人负基础属性
+    //
+    // 原版敌人对象里 wAttackStrength / wMagicStrength / wDefense / wDexterity
+    // 都是 SHORT，允许负数（例如史莱姆武术 -1、防御 -6、镰刀鼬灵力 -30），
+    // 史莱姆防御的计算是 -6 + (等级+6)*4。RMMZ 的
+    // Game_BattlerBase.paramBasePlus() 会 max(0, ...)，param() 又会再按
+    // paramMin()=0 截一次，导致项目里这些负值全部变成 0。
+    // 只对敌人的四项战斗基础属性放开下限，其余（HP/MP 等）保持 RMMZ 规则。
+    //=============================================================================
+
+    const ENEMY_SIGNED_PARAMS = new Set([2, 3, 4, 6]); // 武术 / 防御 / 灵力 / 身法
+
+    const _palBattleCoreParamBasePlus = Game_BattlerBase.prototype.paramBasePlus;
+    Game_BattlerBase.prototype.paramBasePlus = function (paramId) {
+        if (this.isEnemy && this.isEnemy() && ENEMY_SIGNED_PARAMS.has(paramId)) {
+            return this.paramBase(paramId) + this.paramPlus(paramId);
+        }
+        return _palBattleCoreParamBasePlus.call(this, paramId);
+    };
+
+    const _palBattleCoreParamMin = Game_BattlerBase.prototype.paramMin;
+    Game_BattlerBase.prototype.paramMin = function (paramId) {
+        if (this.isEnemy && this.isEnemy() && ENEMY_SIGNED_PARAMS.has(paramId)) {
+            return -32768;
+        }
+        return _palBattleCoreParamMin.call(this, paramId);
+    };
+
+    //=============================================================================
+    // 装备权限（原版 uigame.c:1931-2045）
+    //
+    // 原版逐件装备用 wFlags 的第 6~10 位分别限制 李/赵/林/巫后/阿奴 五个角色；
+    // RMMZ 只能用职业的武器/防具类型粗粒度授权，所以会多放或少放人。
+    // 每个装备备注里的 <palEquipMask:N> 就是从 Objects.csv Word6 原样取出的五位
+    // 权限掩码（bit0 李、bit1 赵、bit2 林、bit3 巫后、bit4 阿奴）。
+    // 第六槽有固定初装，没有换装许可。续传模式可单独关闭这一规则。
+    //=============================================================================
+
+    const PAL_EQUIP_ROLE_BY_ACTOR = { 1: 0, 2: 1, 3: 2, 4: 4, 5: 3 };
+    const fixedEquipment = actor => PalBattleCore.classicRole6 && actor.actorId() === 6;
+    // MZ 将换装权限同时用作卸下检查。原版第六槽的固定初装必须保留。
+    const _initEquips = Game_Actor.prototype.initEquips;
+    Game_Actor.prototype.initEquips = function (equips) {
+        if (this.actorId() === 6) equips = fixedEquipment(this) ? this.actor().equips : [];
+        _initEquips.call(this, equips);
+    };
+    for (const method of ["releaseUnequippableItems", "changeEquip", "forceChangeEquip", "discardEquip", "isEquipChangeOk"]) {
+        const original = Game_Actor.prototype[method];
+        Game_Actor.prototype[method] = function (...args) {
+            if (fixedEquipment(this)) return false;
+            return original.apply(this, args);
+        };
+    }
+
+    // 旧存档只在载入内存后补齐。不同的旧装备退回背包，背包已满则保留原槽。
+    const _extractSaveContents = DataManager.extractSaveContents;
+    DataManager.extractSaveContents = function (contents) {
+        _extractSaveContents.call(this, contents);
+        const actor = $gameActors._data[6];
+        if (!actor || !fixedEquipment(actor)) return;
+        const slots = actor.equipSlots();
+        actor.actor().equips.forEach((id, i) => {
+            const old = actor._equips[i]?.object();
+            const weapon = slots[i] === 1;
+            if (old === (weapon ? $dataWeapons : $dataArmors)[id]) return;
+            if (old && $gameParty.hasMaxItems(old)) return;
+            if (old) $gameParty.gainItem(old, 1);
+            if (!actor._equips[i]) actor._equips[i] = new Game_Item();
+            actor._equips[i].setEquip(weapon, id);
+        });
+        actor.refresh();
+    };
+    const _palBattleCoreCanEquip = Game_BattlerBase.prototype.canEquip;
+    Game_BattlerBase.prototype.canEquip = function (item) {
+        if (this.isActor && this.isActor() && item) {
+            if (fixedEquipment(this)) return false;
+            const role = PAL_EQUIP_ROLE_BY_ACTOR[this.actorId()];
+            if (role !== undefined) {
+                const m = /<palEquipMask:\s*(\d+)>/i.exec(item.note);
+                if (m) return (Number(m[1]) & (1 << role)) !== 0;
+            }
+        }
+        return _palBattleCoreCanEquip.call(this, item);
     };
 
     //=============================================================================
@@ -134,6 +227,7 @@
     PalBattleCore.actorElementResist = function (actor, palElem) {
         if (!actor) return 0;
         let res = PalBattleCore.actorBaseResist(actor, palElem);
+        if (palElem === 6) res += Number(actor._palPoisonResistBonus) || 0; // 大蒜临时毒抗 +30
         const equips = actor.equips ? actor.equips() : [];
         for (const eq of equips) {
             if (eq && eq.note) res += PalBattleCore.resOfNote(eq.note, palElem);
@@ -145,6 +239,22 @@
     // 毒抗 = palElem 6
     PalBattleCore.actorPoisonResist = function (actor) {
         return PalBattleCore.actorElementResist(actor, 6);
+    };
+
+    // 原版 PLAYERROLES.rgwAttackStrength 等基础属性：
+    //   职业成长（paramBase） + 永久加值（道具 addParam → _paramPlus），
+    //   但【不含装备】和恒久以外的临时效果。梦蛇等临时 +100% 也记在
+    //   _paramPlus 里，所以用 _palTrance 记录值从「基础」中扣回。
+    PalBattleCore.actorBaseParam = function (battler, paramId) {
+        if (!battler || !battler.paramBase) return 0;
+        let v = battler.paramBase(paramId) +
+            Game_BattlerBase.prototype.paramPlus.call(battler, paramId);
+        const tr = battler._palTrance;
+        if (tr) {
+            if (paramId === 2) v -= tr.atk || 0;
+            else if (paramId === 6) v -= tr.agi || 0;
+        }
+        return v;
     };
 
     //=============================================================================
@@ -159,7 +269,7 @@
     };
 
     // 物理攻击（普攻）
-    PalBattleCore.physicalDamage = function (subject, target) {
+    PalBattleCore.physicalDamage = function (subject, target, action) {
         let str, def, res;
         if (subject.isActor()) {
             // 我方普攻敌人（fight.c 3628-3663）
@@ -183,8 +293,11 @@
         if (subject.isActor()) {
             dmg += randInt(1, 2);
             // 天罡战气（kStatusBravery，fight.c 3640）：必定会心一击
-            if (randInt(0, 5) === 0 || PalBattleCore.hasBravery(subject)) dmg *= 3;
-            if (subject.actorId() === 1 && randInt(0, 11) === 0) dmg *= 2; // 李逍遥追加攻击（1/12）
+            const critical = randInt(0, 5) === 0 || PalBattleCore.hasBravery(subject);
+            const extra = subject.actorId() === 1 && randInt(0, 11) === 0;
+            if (critical) dmg *= 3;
+            if (extra) dmg *= 2;
+            if (action) (action._palCriticalRounds ||= []).push(critical || extra);
             dmg = Math.floor(dmg * randFloat(1, 1.125));
         } else {
             dmg += randInt(0, 1);
@@ -239,6 +352,13 @@
                 const wine = $dataItems[PalBattleCore.WINE_ITEM_ID];
                 if (wine && $gameParty.numItems(wine) <= 0) return 0; // 没酒 → 施法失败
                 $gameParty.loseItem(wine, 1);
+                // 原版 ScriptOnSuccess(43126-43134) 每次成功施放推进一条 0x0001；
+                // 连续 9 次后第 9 次执行 0x0056，永久移除该角色的「酒神」。
+                subject._palJiushenCasts = (subject._palJiushenCasts || 0) + 1;
+                if (subject._palJiushenCasts >= 9) {
+                    const skill = $dataSkills.find(s => s && s.name === "酒神");
+                    if (skill) subject.forgetSkill(skill.id);
+                }
             }
             const mp = subject.mp;
             subject.setMp(0);
@@ -296,13 +416,24 @@
         [-2, 0, 0, -1, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]
     ];
 
+    // 战场自带的屏幕波纹等级（Data.mkf chunk5 BATTLEFIELD.wScreenWave）。
+    // 原版 battle.c:1559-1563 开场把 gpGlobals->wScreenWave 设为场地值；
+    // 仙术 wWave 再在其上叠加，effects 结束时恢复。98 的 58 个战场中
+    // 仅 18/22/32/35/50 有非零值。之前工程只按仙术自己的 wWave 判断留场，
+    // 漏了这层全局波纹（尤其 32 号战场 128 级，会抑制所有 wKeepEffect 留场）。
+    PalBattleCore.PAL_FIELD_WAVE = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        2, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 4,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+        0, 0, 0, 0
+    ];
+
     // 战场编号：原版是【场景级】的（script.c 1719-1724，opcode 0x004A 在场景进入脚本里
     // 设置 gpGlobals->wNumBattleField），不是部队级的。本工程 MapNNN.json ⇔ PAL 地图 N，
     // 由 tools/pal_extract_battlefield.py 从 sss.mkf chunk1 的 SCENE 表提取后写进地图备注。
     // 部队备注 <palField:N> 仍保留作为兜底（个别剧情战可覆盖地图默认值）。
     PalBattleCore.battleFieldIndex = function () {
-        const g = (typeof $gameMap !== "undefined") ? $gameMap : null;
-        const map = g && g.map ? g.map() : null;
+        const map = (typeof $dataMap !== "undefined") ? $dataMap : null;
         if (map && map.note) {
             const mm = /<palField:\s*(\d+)>/i.exec(map.note);
             if (mm) return Number(mm[1]);
@@ -316,6 +447,10 @@
         if (!(palElem >= 1 && palElem <= 5)) return 0; // 毒系不吃战场加成（fight.c 242）
         const row = PalBattleCore.PAL_FIELD[PalBattleCore.battleFieldIndex()];
         return row ? row[palElem - 1] : 0;
+    };
+
+    PalBattleCore.fieldScreenWave = function () {
+        return PalBattleCore.PAL_FIELD_WAVE[PalBattleCore.battleFieldIndex()] || 0;
     };
 
     //=============================================================================
@@ -412,7 +547,7 @@
     PalBattleCore.isHelpless = function (actor) {
         if (!actor || !actor.isActor || !actor.isActor()) return false;
         if (!actor.isAlive()) return true;
-        if (actor.hp < Math.min(100, actor.mhp / 5)) return true; // PAL_IsPlayerDying fight.c 47-48
+        if (actor.hp < Math.min(100, Math.floor(actor.mhp / 5))) return true; // PAL_IsPlayerDying fight.c 47-48
         for (const id of NO_GUARD_STATES) {
             if (actor.isStateAffected(id)) return true;
         }
@@ -435,31 +570,26 @@
         return a;
     };
 
-    PalBattleCore.resolveCover = function (action, target) {
-        if (!action || !target) return null;
-        const subject = action.subject();
-        if (!subject || !subject.isEnemy || !subject.isEnemy()) return null; // 只有敌人打我方
-        if (!action.isAttack || !action.isAttack()) return null;             // 只有普攻（fight.c 4910）
-        if (!target.isActor || !target.isActor() || !target.isAlive()) return null;
-        if (randInt(0, 16) < COVER_CHANCE) return null;                      // fAutoDefend == FALSE
-        if (!PalBattleCore.isHelpless(target)) return null;                  // 好端端的不需要人掩护
-        const coverer = PalBattleCore.covererOf(target);
-        if (!coverer) return null;
-        if (PalBattleCore.isHelpless(coverer)) return null;                  // fight.c 4961-4967
-        return coverer;
-    };
-
-    // 演出交给 palBattleAnim（它在更后面加载，运行时取）
-    PalBattleCore.performCover = function (action, target, coverer) {
-        const A = window.PalBattleAnim;
-        if (A && A.runCover) A.runCover(action.subject(), target, coverer);
+    // fight.c 4938 只掷一次。先确定谁摆防御帧，等攻击帧播完再用同一结果结算。
+    PalBattleCore.rollPhysicalDefense = function (target) {
+        let coverer = null;
+        let blocked = false;
+        if (target?.isActor() && target.isAlive() && randInt(0, 16) >= COVER_CHANCE) {
+            const ally = PalBattleCore.isHelpless(target) && PalBattleCore.covererOf(target);
+            if (ally && !PalBattleCore.isHelpless(ally)) coverer = ally;
+            else blocked = PalBattleCore.canAutoDefend(target);
+        }
+        return { target, coverer, blocked };
     };
 
     // 原版 sounds.mkf 编号 → audio/se/sfxNNN.ogg
     PalBattleCore.playPalSe = function (num) {
-        if (!num || !window.AudioManager) return;
+        // SDLPAL 的 AUDIO_PlaySound 取绝对值（audio.c）；
+        // 负的 wMagicSound 仍要播放 abs(号)，由调用方另行处理其特效音跳过语义。
+        const id = Math.abs(Number(num) | 0);
+        if (!id || !window.AudioManager) return;
         AudioManager.playSe({
-            name: "sfx" + String(num).padStart(3, "0"),
+            name: "sfx" + String(id).padStart(3, "0"),
             volume: 90, pitch: 100, pan: 0
         });
     };
@@ -487,14 +617,14 @@
         return divisor;
     };
 
-    PalBattleCore.magicDamage = function (subject, target, pal, strOverride) {
+    PalBattleCore.magicDamage = function (subject, target, pal, strOverride, minOne = true) {
         let str;
         if (strOverride !== undefined) {
             str = Math.floor(Math.floor(strOverride * randFloat(10, 11)) / 10);
         } else {
             const atkLv = subject.isActor() ? 0 : (PalBattleCore.enemyMeta(subject) || { lv: 0 }).lv;
             const raw = subject.mat + (subject.isActor() ? 0 : (atkLv + 6) * 6);
-            str = Math.floor(Math.floor(raw * randFloat(10, 11)) / 10);
+            str = Math.floor(Math.floor(Math.max(0, raw) * randFloat(10, 11)) / 10);
         }
         let def;
         if (target.isActor()) {
@@ -530,7 +660,8 @@
         // 我方挨仙术的最终免伤除数（fight.c 4801-4803 / 4836-4838）
         const divisor = PalBattleCore.magicDefendDivisor(target);
         if (divisor > 1) dmg = Math.trunc(dmg / divisor);
-        return Math.max(1, dmg);
+        // 敌方施法在免伤除法后可以为零（fight.c 4798-4810）。
+        return Math.max(minOne && !target.isActor() ? 1 : 0, dmg);
     };
 
     //=============================================================================
@@ -541,7 +672,7 @@
     Game_Action.prototype.makeDamageValue = function (target, critical) {
         const item = this.item();
         if (this.isAttack()) {
-            return PalBattleCore.physicalDamage(this.subject(), target);
+            return PalBattleCore.physicalDamage(this.subject(), target, this);
         }
         if (this.isSkill()) {
             const pal = PalBattleCore.parseMeta(item);
@@ -568,21 +699,26 @@
     // 结算前先跑一遍脚本伤害（真气清零 / 扣钱），多目标只跑一次
     const _apply = Game_Action.prototype.apply;
     Game_Action.prototype.apply = function (target) {
-        // 每次受击重掷一次「仙术自动防御」（原版 fight.c 4719-4757 在敌方出招前逐目标判一次）
-        target._palMagAutoDefend = null;
+        const motion = this._palEnemyMotion;
+        target._palMagAutoDefend = motion?.guards?.get(target) ?? null;
         PalBattleCore.prepareSpecial(this);
-        // 队友掩护：成立则整段伤害 + 附带道具都不跑（fight.c 5052 / 5139）
-        const coverer = PalBattleCore.resolveCover(this, target);
-        if (coverer) {
+        const physical = this.subject()?.isEnemy() && this.isAttack() && target.isActor();
+        const defense = !physical ? null : motion?.defense?.target === target
+            ? motion.defense : PalBattleCore.rollPhysicalDefense(target);
+        if (defense?.coverer) {
             this.subject().clearResult();
-            const result = target.result();
-            result.clear();       // used=false → 日志里不弹数字、不弹状态
-            PalBattleCore.performCover(this, target, coverer);
-            return result;
+            target.result().clear();
+            return target.result();
         }
-        const result = _apply.call(this, target);
-        PalBattleCore.applyEquivItem(this, target);
-        return result;
+        this._palDefense = defense;
+        try {
+            const result = _apply.call(this, target);
+            // 经典战斗在双方归位后才运行附带道具脚本（fight.c 5139）。
+            if (!motion || !physical) PalBattleCore.applyEquivItem(this, target);
+            return result;
+        } finally {
+            this._palDefense = null;
+        }
     };
 
     // 普通攻击使用专用的基本技能（数据库中的技能1“梦蛇”是仙剑仙术，不能当普攻）
@@ -598,19 +734,71 @@
     // 不按队伍或敌人 ID 另立名单（最小原则）。
     //=============================================================================
 
-    BattleManager.processEscape = function () {
-        if (!BattleManager.canEscape()) return false;
-        $gameParty.performEscape();
-        SoundManager.playEscape();
-        const actor = this.actor();
-        const str = actor ? actor.luk : $gameParty.leader().luk; // 逃跑率
+    // 逃跑率判定（原版：逃跑者吉运 vs 敌方总身法+等级修正）。
+    PalBattleCore.escapeRoll = function (actor) {
+        const who = actor || $gameParty.leader();
+        const str = who ? who.luk : 0;
         let def = 0;
         for (const enemy of $gameTroop.members()) {
             if (!enemy || enemy.isDead()) continue;
             const meta = PalBattleCore.enemyMeta(enemy);
             def += enemy.agi + ((meta ? meta.lv : 0) + 6) * 4;
         }
-        const success = str >= randInt(0, def);
+        return str >= randInt(0, def);
+    };
+
+    // 队列中的逃跑动作结算（kBattleActionFlee）。失败不能调
+    // BattleManager.onEscapeFailure：MZ 那里会清空全队动作并重新 startTurn；
+    // 原版只消耗逃跑者这一击，其他已排队的角色动作仍继续。
+    PalBattleCore.performFleeAction = function (subject) {
+        if (!BattleManager.canEscape()) return false;
+        $gameParty.performEscape();
+        const actor = subject || BattleManager.actor() || $gameParty.leader();
+        const success = PalBattleCore.escapeRoll(actor);
+        if (success) {
+            BattleManager.onEscapeSuccess();
+        } else {
+            BattleManager._escapeRatio = (BattleManager._escapeRatio || 0) + 0.1;
+            BattleManager.displayEscapeFailureMessage();
+            // 失败时只需收回逃跑动作，不能清掉队伍里其他人的待执行动作。
+            $gameParty.requestMotionRefresh();
+            if (window.PalExperience &&
+                typeof window.PalExperience.addHiddenCount === "function") {
+                window.PalExperience.addHiddenCount(actor, 6, 2);
+            }
+        }
+        return success;
+    };
+
+    // 菜单/快捷键的逃跑是 guard 占位 + _palFlee 标记，在真正轮到时结算。
+    // 先跑 prepare/isValid：混乱会把手上的动作变成打同伴、眠/定身无法行动，
+    // 这些情况不能再按原逃跑动作处理。成功后战斗结束；失败只移除当前动作。
+    const _palProcessTurnBeforeFlee = BattleManager.processTurn;
+    BattleManager.processTurn = function () {
+        const subject = this._subject;
+        const action = subject && subject.isActor && subject.isActor() &&
+            subject.currentAction ? subject.currentAction() : null;
+        if (action && action._palFlee) {
+            action.prepare();
+            if (action.isGuard() && action.isValid()) {
+                // 不经过 startAction 的 palBattleAnim 钩子，这里补掉上次防御残留的防御姿态。
+                if (subject.isStateAffected(GUARD_STATE_ID)) {
+                    subject.removeState(GUARD_STATE_ID);
+                }
+                subject.removeCurrentAction();
+                PalBattleCore.performFleeAction(subject);
+                return;
+            }
+        }
+        _palProcessTurnBeforeFlee.call(this);
+    };
+
+    // 仍保留直接逃跑入口（其它插件/测试可能还会调用）；通过它失败时
+    // 会走完整 MZ onEscapeFailure，现有演出/回合重置行为不变。
+    BattleManager.processEscape = function () {
+        if (!BattleManager.canEscape()) return false;
+        $gameParty.performEscape();
+        const success = PalBattleCore.escapeRoll(this.actor());
         if (success) {
             this.onEscapeSuccess();
         } else {
@@ -624,16 +812,16 @@
     // 行动顺序：加权身法 = 实际身法 × 行动系数 × RandomFloat(0.9, 1.1)
     //
     //   fight.c 1529-1566（我方入队）/ 1465-1492（敌方入队）
-    //   实际身法 PAL_GetPlayerActualDexterity（fight.c 335-386）：
-    //       加速 <palHaste> ×6/5、迟缓 <palSlow> ×2/3、濒死 ×4/5
+    //   实际身法 PAL_GetPlayerActualDexterity（fight.c 335-386，PAL_CLASSIC）：
+    //       加速 <palHaste> ×3、上限 999；迟缓与濒死不在这里处理
     //   行动系数（fight.c 1531-1561）：
     //       合击 ×10 / 防御 ×5 / 对我方仙术·道具 ×3 / 攻击·对敌仙术 ×1 / 逃跑 ÷2
     //       濒死【再】÷2（与上面的 ×4/5 叠加）
-    //   敌方身法 PAL_GetEnemyDexterity（fight.c 288-330）：
-    //       身法 + (等级+6)×3，下限 20；加速 ×6/5、迟缓 ×2/3
+    //   敌方身法 PAL_GetEnemyDexterity（fight.c 288-330，PAL_CLASSIC）：
+    //       身法 + (等级+6)×3；最低 20 与加速/迟缓都是 #ifndef PAL_CLASSIC 分支
     //
-    //   ⚠ 逃跑在本工程里是 BattleManager.processEscape()，不占行动队列，
-    //     所以「逃跑 ÷2」没有落点（原版逃跑是一个占队列的 action，会排到最后）。
+    //   逃跑作为 guard 占位 + _palFlee 动作入队（见 processTurn 拦截），
+    //   速度系数走上面的 ÷2；真正判定在轮到该动作时执行。
     //=============================================================================
 
     const HASTE_NOTE = "palHaste";
@@ -642,30 +830,35 @@
     // fight.c 29-49：HP < min(100, 最大HP/5)
     PalBattleCore.isDying = function (battler) {
         if (!battler) return false;
-        return battler.hp < Math.min(100, battler.mhp / 5);
+        // C 的 WORD 整数除法：206/5 = 41（不是 41.2），HP=41 不在濒死
+        return battler.hp < Math.min(100, Math.floor(battler.mhp / 5));
+    };
+
+    // MZ 默认把濒死定义成血量 < mhp/4；原版玩家统一用 fight.c:47-48 的
+    // min(100, mhp/5) 整数除法。UI 血色、行动队列替身等调用 Game_Battler
+    // 的 isDying() 时也应使用同一阈值；敌人保留 MZ 原语义。
+    const _palIsDying = Game_BattlerBase.prototype.isDying;
+    Game_BattlerBase.prototype.isDying = function () {
+        if (this.isActor && this.isActor()) {
+            return this.isAlive() && PalBattleCore.isDying(this);
+        }
+        return _palIsDying.call(this);
     };
 
     PalBattleCore.actualDexterity = function (battler) {
         let d = battler.agi;
+        // PAL_CLASSIC（98 柔情版）：加速 ×3，迟缓与濒死不参与基础身法；
+        // 濒死只在下面 speedOf 里 ÷2，不能再叠 ×4/5。
         if (PalBattleCore.hasStateNote(battler, HASTE_NOTE)) {
-            d = Math.floor(d * 6 / 5);
-        } else if (PalBattleCore.hasStateNote(battler, SLOW_NOTE)) {
-            d = Math.floor(d * 2 / 3);
+            d = Math.floor(d * 3);
         }
-        if (PalBattleCore.isDying(battler)) d = Math.floor(d * 4 / 5);
-        return d;
+        return Math.min(999, d);
     };
 
     PalBattleCore.enemyDexterity = function (enemy) {
         const meta = PalBattleCore.enemyMeta(enemy);
-        let d = enemy.agi + ((meta ? meta.lv : 0) + 6) * 3;
-        if (d < 20) d = 20;                                  // 非 PAL_CLASSIC 分支
-        if (PalBattleCore.hasStateNote(enemy, HASTE_NOTE)) {
-            d = Math.floor(d * 6 / 5);
-        } else if (PalBattleCore.hasStateNote(enemy, SLOW_NOTE)) {
-            d = Math.floor(d * 2 / 3);
-        }
-        return d;
+        // 最低 20、加速/迟缓全在 #ifndef PAL_CLASSIC 分支里，经典版不启用。
+        return enemy.agi + ((meta ? meta.lv : 0) + 6) * 3;
     };
 
     //=============================================================================
@@ -691,7 +884,11 @@
 
     // 行动系数。coef 显式传入时优先（合体技用 10）
     PalBattleCore.actionCoefficient = function (action) {
+        if (action._palFlee) return 0.5;                    // kBattleActionFlee ÷2
         if (action.isGuard()) return 5;                      // kBattleActionDefend
+        // 投掷走独立动作（原版 kBattleActionThrowItem），速度系数是 1；
+        // 只有“使用物品”(kBattleActionUseItem) 才乘 3。
+        if (action._palThrow) return 1;
         if (action.isItem()) return 3;                       // kBattleActionUseItem
         if (action.isSkill() && !action.isForOpponent()) return 3;  // 对我方仙术
         return 1;                                            // 普攻 / 对敌仙术
@@ -700,14 +897,19 @@
     PalBattleCore.speedOf = function (action, coef) {
         const subject = action.subject();
         if (!subject) return 0;
-        const base = subject.isActor()
-            ? PalBattleCore.actualDexterity(subject)
-            : PalBattleCore.enemyDexterity(subject);
-        let d = Math.floor(base * (coef === undefined
-            ? PalBattleCore.actionCoefficient(action) : coef));
-        if (subject.isActor() && PalBattleCore.isDying(subject)) d = Math.floor(d / 2);
-        d = Math.floor(d * (0.9 + Math.random() * 0.2));     // RandomFloat(0.9,1.1)
-        return Math.max(1, d);
+        let d;
+        if (subject.isActor()) {
+            const base = PalBattleCore.actualDexterity(subject);
+            // 行动类型系数属于玩家行动队列（fight.c 1525-1535），
+            // 敌方队列只按 wDexterity 取值，不因招式/投掷再乘系数。
+            d = Math.floor(base * (coef === undefined
+                ? PalBattleCore.actionCoefficient(action) : coef));
+            if (PalBattleCore.isDying(subject)) d = Math.floor(d / 2);
+        } else {
+            d = PalBattleCore.enemyDexterity(subject);
+        }
+        // 队列以 SHORT 比较，负身法和零身法都必须保留。
+        return Math.trunc(d * (0.9 + Math.random() * 0.2));
     };
 
     Game_Action.prototype.speed = function () {
@@ -786,13 +988,27 @@
     //=============================================================================
 
     const PAL_ENEMY_HIT = 10 / 17; // 1 - 7/17，原版敌人物理攻击的有效命中率
+    // 原版没有「命中之后再掷一次闪避」；RMMZ 的 5% 基础闪避/职业 EVA 特性会让
+    // 实际命中再乘 0.95（正常 58.82% → 55.88%），且与格挡/掩护重复判定。
+    // 所有回避都已在 itemHit / resolveCover / 仙术自动格挡里处理。
+    Game_Action.prototype.itemEva = function (/*target*/) {
+        return 0;
+    };
+
     Game_Action.prototype.itemHit = function (target) {
         const item = this.item();
         const rate = (item ? item.successRate : 100) * 0.01;
         const subject = this.subject();
+        if (this._palDefense?.target === target) return this._palDefense.blocked ? 0 : rate;
         if (subject && subject.isEnemy() && this.isPhysical()) {
             // 昏睡 / 疯魔 / 定身(迟缓) 无法格挡 → 必中（fight.c 4974-4986）
             if (!PalBattleCore.canAutoDefend(target)) return rate;
+            // 濒死目标若有健康掩护者：原版同一个 fAutoDefend(7/17) 掷骰决定
+            // 「掩护」还是「不掩护」；不掩护时也同时失去自动格挡，不再另掷一次。
+            if (this.isAttack() && PalBattleCore.isDying(target)) {
+                const coverer = PalBattleCore.covererOf(target);
+                if (coverer && !PalBattleCore.isHelpless(coverer)) return rate;
+            }
             return rate * PAL_ENEMY_HIT;
         }
         return rate;
@@ -821,7 +1037,20 @@
         if (res && (res.missed || res.evaded)) return;   // 原版：只有打中才判定
         if (randInt(1, 10) > eq.rate) return;            // rate >= RandomLong(1,10)
         if (randInt(1, 100) <= PalBattleCore.actorElementResist(target, 6)) return; // 毒抗检定
-        target.addState(eq.state);                       // 会自动记入 result，状态图标即刷新
+        if (eq.turns) {
+            // 黑狗血和忘魂花的 0x002D 不延长已有异常。忘魂花的下一句
+            // PC 39392 仍扣 1 HP，普攻数字已先结算，保留本击的伤害快照。
+            const ids = eq.state === 10 ? [10, 19] : [eq.state];
+            if (!ids.some(id => target.isStateAffected(id))) {
+                target.addState(eq.state);
+                if (target.isStateAffected(eq.state)) target._stateTurns[eq.state] = eq.turns;
+            }
+            if (eq.state === 10) target.setHp(target.hp - 1);
+        } else if (randInt(1, 100) > PalBattleCore.actorElementResist(target, 6)) {
+            // fight.c 5139 外层成功后，0x0029 脚本自身再判一次毒抗。
+            if (window.PalPoison) PalPoison.applyPoisonByState(target, eq.state);
+            else target.addState(eq.state);
+        }
     };
 
     //=============================================================================
@@ -874,7 +1103,10 @@
     Sprite_Battleback.prototype.battleback1Name = function () {
         const pal = PalBattleCore.troopBattleback();
         if (pal) return pal;
-        return _battleback1Name.call(this) || DEFAULT_BATTLEBACK;
+        const explicit = _battleback1Name.call(this);
+        if (explicit) return explicit;
+        const field = PalBattleCore.battleFieldIndex();
+        return field >= 6 && field <= 57 ? "Fbp_" + field + "-1" : DEFAULT_BATTLEBACK;
     };
 
     //=============================================================================
@@ -981,6 +1213,111 @@
 
     Scene_Battle.prototype.itemWindowRect = function () {
         return this.skillWindowRect();
+    };
+
+    //=============================================================================
+    // 寿葫芦：原版装备脚本挂「HP回补」「MP回补」两个周期性效果，
+    // 每回合各回复 20 HP / 20 MP。工程只有防具备注 <shouhulu>，没有消费逻辑。
+    // 挂在 Game_Battler.onTurnEnd 之后执行，只对活着的装备者生效。
+    //=============================================================================
+
+    const _palBattleCoreOnTurnEnd = Game_Battler.prototype.onTurnEnd;
+    Game_Battler.prototype.onTurnEnd = function () {
+        _palBattleCoreOnTurnEnd.call(this);
+        if (!this.isActor || !this.isActor() || !this.isAlive()) return;
+        const equips = this.equips ? this.equips() : [];
+        const hasShouhulu = equips.some(item => item && /<shouhulu>/i.test(item.note || ""));
+        if (!hasShouhulu) return;
+        if (this.hp < this.mhp) this.gainHp(20);
+        if (this.mp < this.mmp) this.gainMp(20);
+    };
+
+    //=============================================================================
+    // 出手前复验（fight.c 3297-3359, 3415-3448）
+    //
+    // 下指令时有效、轮到自己前才失效的情况（真气被抽干、被咒封、道具/武器
+    // 被用光）在 MZ 里会让 Game_Action.isValid() 返回 false，随后被
+    // BattleManager.processTurn() 静默丢弃。原版会：
+    //   对敌仙术失效 / 投掷物用尽       → 改普通攻击
+    //   辅助仙术失效 / 使用物用尽       → 改防御
+    // 只处理这三类明确失效原因；睡眠/定身等不能行动的情形不误改姿势。
+    //=============================================================================
+
+    // 取消选敌或重新填写指令时，MZ 会沿用 Game_Action 实例。
+    // 类型标志属于一次指令，不应随下一次选技、物品、攻击或防御提交。
+    for (const key of ["clear", "setSkill", "setItem", "setItemObject"]) {
+        const original = Game_Action.prototype[key];
+        Game_Action.prototype[key] = function (...args) {
+            palClearThrowFlags(this);
+            this._palFlee = false;
+            this._palCoopContributors = null;
+            this._palCostFailed = false;
+            this._palCostPaid = false;
+            this._palFailureShown = false;
+            return original.apply(this, args);
+        };
+    }
+
+    function palClearThrowFlags(action) {
+        action._palThrow = false;
+        action._palThrowAll = false;
+        action._palThrowConsumed = false;
+        action._palCoop = false;
+    }
+
+    PalBattleCore.fallbackInvalidAction = function (subject, action) {
+        if (!subject || !action || !subject.isActor()) return false;
+        const item = action.item();
+        if (!item) return false;
+
+        if (action.isSkill() && !action.isAttack() && !action.isGuard()) {
+            const noCost = !subject.canPaySkillCost(item);
+            const sealed = subject.isSkillSealed(item.id) ||
+                (subject.isSkillTypeSealed && subject.isSkillTypeSealed(item.stypeId));
+            const unknown = subject.isLearnedSkill && !subject.isLearnedSkill(item.id);
+            if (!(noCost || sealed || unknown)) return false;
+            const offensive = action.isForOpponent();
+            palClearThrowFlags(action);
+            if (offensive) {
+                action.setAttack();
+                const idx = PalBattleCore.selectAutoTargetFrom(-1);
+                if (idx >= 0) action.setTarget(idx);
+            } else {
+                action.setGuard();
+            }
+            return true;
+        }
+
+        // 投掷可以是普通道具，也可以是武器（Game_Action.isItem() 对武器为 false）。
+        if (action._palThrow) {
+            if ($gameParty.hasItem(item)) return false;
+            palClearThrowFlags(action);
+            action.setAttack();
+            const idx = PalBattleCore.selectAutoTargetFrom(-1);
+            if (idx >= 0) action.setTarget(idx);
+            return true;
+        }
+
+        if (action.isItem()) {
+            if ($gameParty.hasItem(item)) return false; // 还有货，不是原版的失败分支
+            palClearThrowFlags(action);
+            action.setGuard();
+            return true;
+        }
+        return false;
+    };
+
+    // 原版 PAL_BattlePlayerValidateAction 在真正出手时执行；MZ 的对应时点是
+    // Game_Action.prepare()（BattleManager.processTurn 在 isValid 前调用）。
+    // 放在 prepare 里，既覆盖实际战斗，也让「选中时有效、出手前失效」的动作
+    // 在 prepare 之后立刻呈现为回落后的攻击/防御。
+    const _palPrepare = Game_Action.prototype.prepare;
+    Game_Action.prototype.prepare = function () {
+        _palPrepare.call(this);
+        const subject = this.subject();
+        if (subject && subject.isActor && subject.isActor() && !this.isValid()) {
+            PalBattleCore.fallbackInvalidAction(subject, this);
+        }
     };
 
 })();

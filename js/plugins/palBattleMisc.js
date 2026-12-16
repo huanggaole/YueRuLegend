@@ -27,7 +27,8 @@
  *          这里照做，两个子项分别以 battle_use / battle_throw 模式打开道具窗。
  *  · 防御：kBattleActionDefend → PAL_BattleCommitAction；
  *          伤害侧由 palBattleCore 处理（防御时 def×2，原版 fight.c 4956）。
- *  · 逃跑：kBattleActionFlee → BattleManager.processEscape。
+ *  · 逃跑：kBattleActionFlee → 当前角色入队一个 guard 占位 + _palFlee 动作，
+ *          真正判定在 palBattleCore.processTurn（原版半速入队）。
  *          能否逃跑只看事件的「可以逃跑」开关（BattleManager.canEscape），
  *          开关关掉时该菜单项直接置灰；不再按队伍/敌人 ID 判 BOSS。
  *  · 状态：原版是 PAL_PlayerStatus() —— 在战斗画面上【叠加】状态面板，不是切场景。
@@ -310,11 +311,11 @@
     const ITEM_SELECTED_COLORS = ["#FFF8E0", "#E8D8A0", "#FFF8E0", "#FFFFFF"];
 
     // 战斗中「用了也没作用」的道具：RMMZ effects 为空 **且** 原版 ScriptOnUse 里
-    // 没有战斗类 opcode（只有 0x0038 传送 / 0x0062 停追 / 0x0063 引怪 之类的地图指令）。
+    // 没有可执行效果。55~57 由 palItemEffects 对接脚本。
     // 清单由 tools/pal_audit_item_battleuse.py 生成；投掷模式不受此限制
     //（天师符/五灵符这类原版是 throwable，该出现在投掷列表里）。
     const PAL_NO_BATTLE_ITEM_IDS = {
-        55: true, 56: true, 57: true, 59: true, 64: true, 69: true,
+        64: true, 69: true,
         72: true, 73: true, 74: true, 75: true, 76: true, 77: true,
         78: true, 79: true, 96: true, 103: true, 104: true
     };
@@ -601,6 +602,11 @@
     const PAL_THROW_DAMAGE = {
         61: { dmg: 90 }, 62: { dmg: 120 }, 63: { dmg: 170 }, 65: { dmg: 135 },
         66: { dmg: 250 }, 67: { dmg: 400 }, 68: { dmg: 300, all: true },
+        40: { dmg: 0, all: true },   // 盐巴：无脚本，但原版投掷全体
+        69: { dmg: 0, all: true }, 72: { dmg: 0 }, 73: { dmg: 0, all: true },
+        74: { dmg: 0, all: true }, 75: { dmg: 0, all: true },
+        76: { dmg: 0, all: true }, 77: { dmg: 0, all: true },
+        78: { dmg: 0, all: true }, 79: { dmg: 0 }, 80: { dmg: 0 },
         70: { dmg: 0, all: true }, 71: { dmg: 55, all: true },
         81: { dmg: 0 }, 82: { dmg: 0 }, 83: { dmg: 0 }, 84: { dmg: 0 },
         85: { dmg: 0 }, 86: { dmg: 0 }, 87: { dmg: 0 }, 88: { dmg: 0 },
@@ -608,6 +614,34 @@
         94: { dmg: 0 }, 95: { dmg: 0 },
         97: { dmg: 1 }, 98: { dmg: 4 }, 99: { dmg: 1 }, 100: { dmg: 1 },
         101: { dmg: 3 }, 102: { dmg: 1 }
+    };
+    // 0x0042「模拟仙术」：PC 的脚本只给魔晶对象号，基础伤害与元素取 Magics 表。
+    // wBaseDamage 参数为 0 时，PAL_CalcMagicDamage(0, def) 的「攻击强度」部分是 0，
+    // 伤害 = magic.wBaseDamage + 元素/战场修正；不能拿角色灵力当强度。
+    const PAL_THROW_MAGIC = {
+        65: { mid: 79 },  // 雷火珠 → 爆炸（PC 39253）
+        68: { mid: 43 },  // 血玲珑 → 气剑指（PC 39250）
+        69: { mid: 24 },  // 蜂巢 → 御蜂术（PC 39590）
+        70: { mid: 63 },  // 赤蝎粉 → 万蛊蚀天（PC 39260）
+        71: { mid: 91 },  // 毒龙砂 → 毒吞天下（PC 39256）
+        72: { mid: 54 },  // 天师符 → 天师符法（PC 39563）
+        73: { mid: 56 },  // 风灵符 → 风灵符法
+        74: { mid: 57 },  // 雷灵符 → 雷灵符法
+        75: { mid: 58 },  // 水灵符 → 水灵符法
+        76: { mid: 59 },  // 火灵符 → 火灵符法
+        77: { mid: 60 },  // 土灵符 → 土灵符法
+        78: { mid: 23 },  // 冰蚕蛊 → 风雪冰天
+        79: { mid: 14 },  // 火蚕蛊 → 炎杀咒
+        80: { mid: 65 }   // 爆裂蛊 → 爆炸蛊
+    };
+    // 原版 ScriptOnThrow=0（但 kItemFlagThrowable=1）的道具：投掷不应执行
+    // ScriptOnUse 的 MZ effects。3/24 的「使用」是回复，40/42/43/49 是地图/解毒，
+    // 53 的「使用」是给友方上状态；若不拦住，扔给敌人会变成给敌人回血/解毒/上状态。
+    // 62 银针是另一类：它有独立投掷脚本（固定 120），但「使用」的减 9 HP/解状态
+    // 也不能带到投掷里，所以同样走裸投掷结算。
+    const PAL_THROW_BARE_ITEM = {
+        3: true, 24: true, 40: true, 42: true, 43: true, 49: true, 53: true,
+        62: true
     };
     const PAL_WEAPON_THROW = {
         1: { mul: 0 }, 2: { mul: 30 }, 3: { mul: 52 }, 4: { mul: 70 },
@@ -620,21 +654,57 @@
         29: { mul: 400 }, 31: { mul: 32 }, 32: { mul: 115 }, 33: { mul: 255 }
     };
 
+    PalBattleMisc._palSkillByMid = function (mid) {
+        if (!this._palSkillByMidCache) {
+            this._palSkillByMidCache = {};
+            for (const s of $dataSkills) {
+                if (!s) continue;
+                const meta = PalBattleCore.parseMeta(s);
+                if (meta && meta.mid !== undefined) this._palSkillByMidCache[meta.mid] = s;
+            }
+        }
+        return this._palSkillByMidCache[mid] || null;
+    };
+
     PalBattleMisc.throwDamage = function (subject, target, item) {
         if (!item) return 0;
         if (DataManager.isWeapon(item)) {
             // 0x0066：值 = 倍率×5 + 角色武力×rand(0,3)，再代入仙术公式
             const cfg = PAL_WEAPON_THROW[item.id] || { mul: 0 };
-            const base = cfg.mul * 5 + subject.atk * Math.floor(Math.random() * 4);
-            return PalBattleCore.magicDamage(subject, target, { base: 0, elem: 0 }, base);
+            // 原版 rgwAttackStrength 是基础武术（含永久加值、不含装备）。
+            const baseAtk = PalBattleCore.actorBaseParam
+                ? PalBattleCore.actorBaseParam(subject, 2) : subject.paramBase(2);
+            const base = cfg.mul * 5 + baseAtk * Math.floor(Math.random() * 4);
+            return PalBattleCore.magicDamage(subject, target, { base: 0, elem: 0 }, base, false);
         }
         const d = PAL_THROW_DAMAGE[item.id];
-        return d ? d.dmg : 0;   // 0x0021 固定伤害
+        let total = d ? d.dmg : 0;   // 0x0021 固定伤害
+        total += PalBattleMisc.throwMagicDamage(subject, target, item);
+        return total;
+    };
+
+    // 0x0042 的模拟仙术伤害（不含 0x0021 固定伤害）。
+    PalBattleMisc.throwMagicDamage = function (subject, target, item) {
+        if (!item) return 0;
+        const spell = PAL_THROW_MAGIC[item.id];
+        if (!spell) return 0;
+        const skill = PalBattleMisc._palSkillByMid(spell.mid);
+        const pal = skill && PalBattleCore.parseMeta(skill);
+        if (!pal) return 0;
+        // wBaseDamage 参数这里是 0；用 0 作强度，只吃 magic.wBaseDamage
+        // 与元素/战场倍率（原版 PAL_BattleSimulateMagic）。
+        return PalBattleCore.magicDamage(subject, target, pal, 0, false);
+    };
+
+    PalBattleMisc.throwBareItem = function (item) {
+        return !!(item && DataManager.isItem(item) && PAL_THROW_BARE_ITEM[item.id]);
     };
 
     PalBattleMisc.throwIsAll = function (item) {
+        if (!item || !DataManager.isItem(item)) return false;
         const d = PAL_THROW_DAMAGE[item.id];
-        return !!(d && d.all);
+        const m = PAL_THROW_MAGIC[item.id];
+        return !!(d && d.all) || !!(m && m.all);
     };
 
     // 投掷施毒交给 palPoison.js（含蛊相克即死），这里保留兼容入口
@@ -892,8 +962,16 @@
         const item = this._itemWindow ? this._itemWindow.item() : null;
         const action = BattleManager.inputtingAction();
         if (this._palItemMode === "battle_throw" && item && action) {
+            // ⚠ 不能走 MZ 原生 onItemOk 的 action.setItem(item.id)：
+            // 它只按 $dataItems[id] 解析对象，武器投掷（如 2 号铁剑）会被
+            // 同编号的 2 号止血草顶替。这里直接绑定投掷窗里选中的真实对象。
+            action.setItemObject(item);
             action._palThrow = true;
             action._palThrowAll = PalBattleMisc.throwIsAll(item);
+            $gameParty.setLastItem(item);
+            this.onSelectAction();
+            if (this._palItemHelpWindow) this._palItemHelpWindow.hide();
+            return;
         }
         _onItemOk.call(this);
         if (this._palItemHelpWindow) this._palItemHelpWindow.hide();
@@ -939,6 +1017,17 @@
         return _makeTargets.call(this);
     };
 
+    // 投掷不要求目标能通过普通「使用物品」条件（原版只看 kItemFlagThrowable）。
+    // MZ 的 isValid 走 actor.canUse(item)，武器会直接返回 false，从而在行动提交时被丢弃。
+    const _palIsValid = Game_Action.prototype.isValid;
+    Game_Action.prototype.isValid = function () {
+        if (this._palThrow) {
+            const item = this.item();
+            return !!item && $gameParty.hasItem(item);
+        }
+        return _palIsValid.call(this);
+    };
+
     //-----------------------------------------------------------------------------
     // 投掷伤害与消耗
     //-----------------------------------------------------------------------------
@@ -949,6 +1038,30 @@
             return PalBattleMisc.throwDamage(this.subject(), target, this.item());
         }
         return _makeDamageValue.call(this, target, critical);
+    };
+
+    // 武器没有物品的 damage/effects/hitType 字段，MZ 原生 apply 会在
+    // this.item().effects、this.item().damage.type 等处直接报错/误判。
+    // 原版投掷武器只跑 ScriptOnThrow 的伤害并在最后扣 1 件，因此这里走
+    // 专用结算：只给一次 throwDamage 伤害，不进入物品效果/回避/会心流程。
+    PalBattleMisc.applyThrownWeapon = function (action, target) {
+        const result = target.result();
+        action.subject().clearResult();
+        result.clear();
+        result.used = true;
+        result.missed = false;
+        result.evaded = false;
+        result.physical = false;
+        result.drain = false;
+        result.critical = false;
+        result.success = true;
+        const value = action.makeDamageValue(target, false);
+        if (value > 0) {
+            target.gainHp(-value);
+            target.onDamage(value);
+        }
+        action.updateLastTarget(target);
+        return result;
     };
 
     // 原版 fight.c 4367：投掷后统一从背包 -1（消耗品 MZ 自己会扣，这里只补非消耗品）
@@ -965,9 +1078,48 @@
 
     const _applyForThrow = Game_Action.prototype.apply;
     Game_Action.prototype.apply = function (target) {
+        if (this._palThrow && DataManager.isWeapon(this.item())) {
+            const result = PalBattleMisc.applyThrownWeapon(this, target);
+            PalBattleMisc.consumeThrownItem(this);
+            return result;
+        }
+        if (this._palThrow && PalBattleMisc.throwBareItem(this.item())) {
+            // 投掷不走 ScriptOnUse；投掷脚本为 0 的道具只消耗不生效，
+            // 银针则只执行它自己的 0x0021 固定 120 伤害。
+            const result = PalBattleMisc.applyThrownWeapon(this, target);
+            PalBattleMisc.consumeThrownItem(this);
+            return result;
+        }
         const result = _applyForThrow.call(this, target);
+        // 0x0042 模拟仙术：原版物品的 damage.type 是 0，MZ 基础 apply 不会
+        // 用 makeDamageValue 结算，raw item effects 里通常也没写这部分；
+        // 必须在这里把魔法伤害加到目标（固定 0x0021 伤害仍由数据 effects 负责）。
+        if (this._palThrow && DataManager.isItem(this.item()) && target) {
+            const hit = target.result();
+            if (hit && hit.isHit()) {
+                const magic = PalBattleMisc.throwMagicDamage(this.subject(), target, this.item());
+                if (magic > 0 && target.isAlive()) {
+                    const before = hit.hpDamage || 0;
+                    target.gainHp(-magic);
+                    hit.hpDamage = before + magic;
+                    hit.hpAffected = true;
+                    target.onDamage(magic);
+                }
+            }
+        }
         PalBattleMisc.consumeThrownItem(this);
         return result;
+    };
+
+    // MZ 的 applyGlobal 会遍历 item().effects；武器没有该字段，会直接抛异常。
+    // 投掷武器没有 common event 效果，只需要更新 last subject。
+    const _palApplyGlobal = Game_Action.prototype.applyGlobal;
+    Game_Action.prototype.applyGlobal = function () {
+        if (this._palThrow && DataManager.isWeapon(this.item())) {
+            this.updateLastSubject();
+            return;
+        }
+        _palApplyGlobal.call(this);
     };
 
     const _createActorCommandWindow = Scene_Battle.prototype.createActorCommandWindow;
@@ -1038,11 +1190,16 @@
         this.onSelectAction();
     };
 
-    // 逃跑（对齐原按钮流程：processEscape；事件未勾选「可以逃跑」时禁用，失败后可继续输入）
+    // 逃跑：提交当前角色的逃跑动作用于行动队列（原版 kBattleActionFlee，
+    // 半速入队）；真正的判定在 palBattleCore.processTurn 中执行。
     Scene_Battle.prototype.onMiscEscape = function () {
         this.closePalMisc();
-        this._actorCommandWindow.deactivate();
-        BattleManager.processEscape();
+        if (!BattleManager.canEscape()) return;
+        const action = BattleManager.inputtingAction();
+        if (!action) return;
+        action.setGuard();
+        action._palFlee = true;
+        this.onSelectAction();
     };
 
     // 状态：原版是叠加在战斗画面上的面板（PAL_PlayerStatus），

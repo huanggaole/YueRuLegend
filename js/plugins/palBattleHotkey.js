@@ -197,7 +197,8 @@
             cls: cls, id: id,
             target: action._targetIndex,
             thr: !!action._palThrow,
-            thrAll: !!action._palThrowAll
+            thrAll: !!action._palThrowAll,
+            coop: !!action._palCoop, flee: !!action._palFlee
         };
     };
 
@@ -246,7 +247,7 @@
 
         if (snap.cls === "skill") {
             // 原版：真气不够 → 治疗/群体/变身类改防御，其余改普攻（fight.c 1879-1897）
-            if (obj.mpCost > actor.mp) {
+            if (!snap.coop && obj.mpCost > actor.mp) {
                 const t = obj.scope;
                 const friendly = (t >= 7 && t <= 13) || t === 11;
                 if (friendly) { setGuard(action); }
@@ -265,6 +266,9 @@
         action._item._itemId = snap.id;
         action._palThrow = snap.thr;
         action._palThrowAll = snap.thrAll;
+        action._palFlee = !!snap.flee;
+        action._palCoop = !!snap.coop;
+        if (action._palCoop) BattleManager._palCoopConsumeAll = true;
         action._targetIndex = snap.target;
         fixTarget(action);
     };
@@ -471,13 +475,17 @@
     };
 
     PalHotkey.pressFlee = function (scene) {
-        closeCommand(scene);
         if (!BattleManager.canEscape()) {
+            closeCommand(scene);
             SoundManager.playBuzzer();
             restoreCommand(scene);
             return;
         }
-        BattleManager.processEscape();
+        const action = BattleManager.inputtingAction();
+        if (!action) return;
+        action.setGuard();
+        action._palFlee = true;
+        scene.onSelectAction();
     };
 
     PalHotkey.pressStatus = function (scene) {

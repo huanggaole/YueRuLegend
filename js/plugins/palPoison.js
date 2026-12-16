@@ -243,6 +243,61 @@
         return turn >= def.ladder.length - 1;
     };
 
+    // 首次中毒时立刻运行一次毒脚本（script.c 0x0028/0x0029 的 PAL_RunTriggerScript）：
+    //  · 固定毒脚本（0x0021/0x001B）当场造成一次毒伤害；
+    //  · 阶梯毒脚本首条是 0x0001，只会把指针推进到下一行（项目用 turn=1 表示），
+    //    因此第一个回合末就使用阶梯第 1 档，而不是第 0 档。
+    //  · 同一毒对象已在身上时不再触发（原版 PAL_AddPoisonForPlayer / 0x0028）。
+    PalPoison.applyFlatDamage = function (battler, dmg) {
+        if (!battler || dmg <= 0 || battler.isDead()) return;
+        const actual = Math.min(dmg, battler.hp);
+        if (actual <= 0) return;
+        const result = battler.result();
+        const before = result && result.hpDamage || 0;
+        battler.gainHp(-actual);
+        if (result) {
+            result.hpDamage = before + actual;
+            result.hpAffected = true;
+            result.used = true;
+        }
+        if (battler.startDamagePopup) battler.startDamagePopup();
+        if (battler.hp <= 0) PalPoison.kill(battler);
+    };
+
+    PalPoison.applyPoisonByState = function (target, stateId) {
+        if (!target || target.isDead && target.isDead()) return false;
+        const def = POISON[stateId];
+        if (!def) return false;
+        if (target.isActor() && def.side !== 'player') return false;
+        if (target.isEnemy() && def.side !== 'enemy') return false;
+        if (target.isStateAffected(stateId)) return false;
+        target.addState(stateId);
+        return target.isStateAffected(stateId);
+    };
+
+    // 任意来源真正把毒状态加上时，模拟原版立刻运行一次毒脚本：
+    // 阶梯毒推进到下一行，固定毒当场造成一次伤害（PAL_AddPoisonForPlayer 等）。
+    PalPoison.runInitialScript = function (battler, stateId) {
+        const def = POISON[stateId];
+        if (!def) return;
+        if (def.ladder) {
+            if (!battler[turnKey]) battler[turnKey] = {};
+            battler[turnKey][stateId] = 1;
+        } else if (def.flat !== undefined) {
+            PalPoison.applyFlatDamage(battler, def.flat);
+        }
+    };
+
+    const _palAddState = Game_Battler.prototype.addState;
+    Game_Battler.prototype.addState = function (stateId) {
+        const had = this.isStateAffected(stateId);
+        _palAddState.call(this, stateId);
+        if (!had && this.isStateAffected(stateId) && POISON[stateId]) {
+            PalPoison.clearTurn(this, stateId);
+            PalPoison.runInitialScript(this, stateId);
+        }
+    };
+
     // 统一的「立即死亡」处理（0x005F / 0x0060）
     PalPoison.kill = function (battler) {
         if (!battler || battler.hp <= 0) return;
@@ -334,8 +389,14 @@
         const def = POISON[stateId];
         if (!def || def.side !== 'enemy' || !target.isEnemy()) return;
 
-        target.addState(stateId);
-        PalPoison.clearTurn(target, stateId);
+        // 0x0028：RandomLong(0,9) >= 巫抗 才执行 PAL_AddPoisonForPlayer。
+        // 0x005E/0x0060 在这之后，独立于 0x0028 是否成功。
+        if (window.PalBattleCore) {
+            const sorc = PalBattleCore.enemyMeta(target)?.sorc || 0;
+            if (Math.floor(Math.random() * 10) >= sorc) {
+                PalPoison.applyPoisonByState(target, stateId);
+            }
+        }
 
         // 蛊相克即死（0x005E 判定 + 0x0060）
         const need = COMBO_KO_ENEMY[stateId];
@@ -394,8 +455,11 @@
         if (!stateId) return;
         const def = POISON[stateId];
         if (!def || def.side !== 'player') return;
-        target.addState(stateId);
-        PalPoison.clearTurn(target, stateId);
+        // 0x0029：RandomLong(1,100) > 我方毒抗 才上毒；之后才触发毒脚本。
+        if (window.PalBattleCore &&
+            Math.floor(Math.random() * 100) + 1 > PalBattleCore.actorElementResist(target, 6)) {
+            PalPoison.applyPoisonByState(target, stateId);
+        }
     };
 
     //=============================================================================

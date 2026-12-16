@@ -21,16 +21,14 @@
  *
  * 【隐蛊】（道具 52，Scripts.json 39507: 0x005C operand 3）
  *   全队隐身 3 回合：敌人全体停摆、敌方脚本停摆（fight.c 1213/1680/1716）。
- *   回合计数寄存在 $gameTroop._palHiding，由 palBattleEnemyScript.js 消费，
- *   每场战斗开始清零。
+ *   回合计数寄存在 $gameTroop._palHiding，由 palBattleEnemyScript.js 在每轮末
+ *   递减并消费，每场战斗开始清零。
  *
  * 【金蝉脱壳】（技能 98，Scripts.json 43142: 0x003A）
  *   Boss 战（事件未勾选可逃跑）→ 失败；否则必逃成功。
  *
  * 【傀儡虫】（道具 51，Scripts.json 39522: 0x002D 状态4傀儡×9回合）
- *   对死亡队员使用：复活为 1 体力 + 「傀儡」状态（自动战斗）9 回合。
- *   状态由 tools/pal_patch_special_arts.py 追加（备注 <palPuppet>）。
- *   ⚠ 原版傀儡是 0 血出战，MZ 引擎做不到，近似为 1 血。
+ *   死者保留 0 体力，九回合内自动普攻。存活、治疗和战败仍按实际体力判定。
  *
  * 【全体普攻递减】（fight.c 3681-3730）
  *   武器备注 <AOE>（长鞭/九截鞭/金蛇鞭/玄冥宝刀）的普攻命中全体敌人，
@@ -83,6 +81,31 @@
         return st ? st.id : 0;
     };
 
+    // 保留死亡状态，让存活目标筛选、经验和全灭判定继续使用引擎原有逻辑。
+    Game_Actor.prototype.isPalPuppet = function () {
+        return this.hp === 0 && this.isStateAffected(puppetStateId());
+    };
+
+    const _isStateAddable = Game_Actor.prototype.isStateAddable;
+    Game_Actor.prototype.isStateAddable = function (id) {
+        if (id && id === puppetStateId()) return this.hp === 0 && this.isDead();
+        return _isStateAddable.call(this, id);
+    };
+
+    const _revive = Game_Actor.prototype.revive;
+    Game_Actor.prototype.revive = function () {
+        this.eraseState(puppetStateId());
+        _revive.call(this);
+    };
+
+    // 经典版傀儡只允许普攻。保留死亡状态时 MZ 的 canUse 会拒绝所有技能。
+    const _valid = Game_Action.prototype.isValid;
+    Game_Action.prototype.isValid = function () {
+        const a = this.subject();
+        if (a && a.isPalPuppet?.()) return !!this.item() && this.isAttack();
+        return _valid.call(this);
+    };
+
     //=========================================================================
     // 灵葫咒收妖（0x0064 / 0x0006 / 0x0033 / 0x0060）
     //=========================================================================
@@ -125,6 +148,15 @@
     // 挂载：仙术/道具结算
     //=========================================================================
 
+    // 道具表的 MZ 隐身状态会额外改目标率，且死亡/净化时可能提前解除。
+    // 98 版的 005C 只写全队计时器，死亡成员也随全队一起隐现。
+    const applyItemEffect = Game_Action.prototype.applyItemEffect;
+    Game_Action.prototype.applyItemEffect = function (target, effect) {
+        if (this.isItem() && !this._palThrow && this.item().id === itemIdByName("隐蛊") &&
+            effect.code === Game_Action.EFFECT_ADD_STATE && effect.dataId === 8) return;
+        applyItemEffect.call(this, target, effect);
+    };
+
     const _Game_Action_apply = Game_Action.prototype.apply;
     Game_Action.prototype.apply = function (target) {
         const result = _Game_Action_apply.call(this, target);
@@ -135,19 +167,22 @@
         if (this.isSkill() && this.item().id === LINGHU_SKILL_ID &&
             target && target.isEnemy() && target.isAlive()) {
             if (!PalSA.tryCollect(this, target)) {
-                PalSA.battleLog(FAIL_TEXT);
+                PalSkillFx.showFailure(this, target, FAIL_TEXT);
             }
             return result;
         }
 
         // ---- 金蝉脱壳 ----
         if (this.isSkill() && this.item().id === CICADA_SKILL_ID) {
+            // 对象 392 的 magic flag 是全队技；MZ 的 applyAll 会对每个队员各调用
+            // 一次 apply，逃跑动作只能执行一次。
+            if (this._palCicadaDone) return result;
+            this._palCicadaDone = true;
             if (BattleManager.canEscape()) {
                 $gameParty.performEscape();
-                SoundManager.playEscape();
                 BattleManager.onEscapeSuccess();
             } else {
-                PalSA.battleLog(FAIL_TEXT); // 原版：Boss 战跳失败分支
+                PalSkillFx.showFailure(this, target, FAIL_TEXT);
             }
             return result;
         }
@@ -156,17 +191,18 @@
         if (this.isItem()) {
             const id = this.item().id;
             // 隐蛊：全队隐身 3 回合（敌人停摆由 palBattleEnemyScript 消费）
-            if (id === itemIdByName("隐蛊") && $gameParty.inBattle()) {
-                $gameTroop._palHiding = 3;
-                PalSA.battleLog("大家隐去了身形！");
+            if (id === itemIdByName("隐蛊") && !this._palThrow && $gameParty.inBattle()) {
+                if (!this._palHideApplied) {
+                    this._palHideApplied = true;
+                    PalEnemyScript.enterHiding(3);
+                }
+                this.makeSuccess(target);
                 return result;
             }
-            // 傀儡虫：死者复活为 1 血傀儡（原版 0 血出战，MZ 近似 1 血）
+            // 0x002D 只允许给体力为零的队员挂傀儡状态。
             if (id === PUPPET_ITEM_ID && target && target.isActor() && target.isDead()) {
                 const sid = puppetStateId();
-                target.removeState(target.deathStateId());
-                target.setHp(1);
-                if (sid) {
+                if (sid && (target._stateTurns[sid] || 0) < 9) {
                     target.addState(sid);
                     target._stateTurns[sid] = 9;
                 }
@@ -183,24 +219,10 @@
     };
 
     //=========================================================================
-    // 隐身回合计数：每回合开始 -1，归零时现形（原版 iHidingTime 按时间表减，
-    // ×20 时间单位 ≈ 一整轮，这里按整回合近似）
-    //=========================================================================
-
-    const _BattleManager_startTurn = BattleManager.startTurn;
-    BattleManager.startTurn = function () {
-        _BattleManager_startTurn.call(this);
-        if (($gameTroop._palHiding | 0) > 0) {
-            $gameTroop._palHiding--;
-            if ($gameTroop._palHiding === 0) PalSA.battleLog("大家现出了身形！");
-        }
-    };
-
-    //=========================================================================
     // 鞭类全体普攻 + 递减（fight.c 3681-3730）
-    //   division 从 1 开始，每打一个敌人 ×2；原版站位序 [2,1,0,4,3]，
-    //   这里按部队顺序近似；会心与随机浮动仍是逐目标判定（原版是整轮一次，
-    //   偏差已在报告中注明）。
+    //   每轮 division 从 1 开始，按站位序 [2,1,0,4,3] 跳过空位，每打一个 ×2；
+    //   每轮只掷一次会心（勇状态必会心，但仍消耗一次随机）；双击第二轮重置。
+    //   原版这一支不加单体攻击的 rand(1,2)、李逍遥 1/12 追加、1.0~1.125 浮动。
     //=========================================================================
 
     PalSA.isAoeAttack = function (action) {
@@ -212,30 +234,73 @@
     const _Game_Action_makeTargets = Game_Action.prototype.makeTargets;
     Game_Action.prototype.makeTargets = function () {
         if (PalSA.isAoeAttack(this)) {
-            this._palAoeDiv = 1;
-            return this.repeatTargets($gameTroop.aliveMembers());
+            const troop = [];
+            for (const e of $gameTroop.aliveMembers()) troop[e._palSlot ?? e.index()] = e;
+            const order = [2, 1, 0, 4, 3];
+            const rounds = Math.max(1, this.numRepeats());
+            const targets = [];
+            const divs = [];
+            const crits = [];
+            this._palCriticalRounds = [];
+            for (let r = 0; r < rounds; r++) {
+                // 原版 fCritical = (RandomLong(0,5)==0 || kStatusBravery)
+                // 随机数总是先掷（|| 左侧），再由勇状态兜底。
+                const critical = Math.floor(Math.random() * 6) === 0 ||
+                    PalBattleCore.hasBravery(this.subject());
+                this._palCriticalRounds.push(critical);
+                let division = 1;
+                for (const index of order) {
+                    const t = troop[index];
+                    if (!t || !t.isAlive()) continue;
+                    targets.push(t);
+                    divs.push(division);
+                    crits.push(critical);
+                    division *= 2;
+                }
+            }
+            this._palAoeDivQueue = divs;
+            this._palAoeCritQueue = crits;
+            return targets;
         }
         return _Game_Action_makeTargets.call(this);
     };
 
     const _Game_Action_apply2 = Game_Action.prototype.apply;
     Game_Action.prototype.apply = function (target) {
-        if (this._palAoeDiv !== undefined && PalSA.isAoeAttack(this)) {
-            this._palAoeDivNow = this._palAoeDiv;
-            this._palAoeDiv *= 2; // 每打一个 ×2
+        if (PalSA.isAoeAttack(this) && this._palAoeDivQueue &&
+            this._palAoeDivQueue.length > 0) {
+            this._palAoeNow = true;
+            this._palAoeDivNow = this._palAoeDivQueue.shift();
+            this._palAoeCritNow = this._palAoeCritQueue.shift();
         } else {
+            this._palAoeNow = false;
             this._palAoeDivNow = 0;
+            this._palAoeCritNow = false;
         }
         return _Game_Action_apply2.call(this, target);
     };
 
+    // fight.c 3681-3730 的群攻单体伤害：基础物伤（不含单体追加项）→ 会心 ×3
+    // → 除以本轮 division → 最小 1。
+    PalSA.aoeDamage = function (subject, target, critical, division) {
+        if (!subject || !target) return 0;
+        const meta = PalBattleCore.enemyMeta(target);
+        let dmg = PalBattleCore.baseDamage(subject.atk,
+            target.def + ((meta ? meta.lv : 0) + 6) * 4);
+        const res = meta ? meta.physRes || 0 : 0;
+        if (res) dmg = Math.floor(dmg / res);
+        if (critical) dmg *= 3;
+        if (division > 1) dmg = Math.floor(dmg / division);
+        return Math.max(1, dmg);
+    };
+
     const _Game_Action_makeDamageValue = Game_Action.prototype.makeDamageValue;
     Game_Action.prototype.makeDamageValue = function (target, critical) {
-        let dmg = _Game_Action_makeDamageValue.call(this, target, critical);
-        if (this._palAoeDivNow > 1) {
-            dmg = Math.max(1, Math.floor(dmg / this._palAoeDivNow));
+        if (this._palAoeNow) {
+            return PalSA.aoeDamage(this.subject(), target,
+                this._palAoeCritNow, this._palAoeDivNow);
         }
-        return dmg;
+        return _Game_Action_makeDamageValue.call(this, target, critical);
     };
 
 })();

@@ -3,6 +3,13 @@
  * @plugindesc [v1.0] 仙剑98柔情版战斗动画（敌我待机/攻击/施法/受击/死亡 帧序列复刻）
  * @author AI Assistant
  *
+ * @param mateHitImages
+ * @text 敌人混乱误伤特效
+ * @type file[]
+ * @dir img/animations/
+ * @desc 依播放顺序指定三张图。留空时只保留三帧停顿。
+ * @default []
+ *
  * @help
  * 本插件复刻仙剑98柔情版（WIN95）战斗中的精灵动画规则，需排在 palBattleCore 之后加载。
  *
@@ -16,12 +23,12 @@
  *   跳到目标旁(-132,-48) → 攻击帧区(每帧 actWait 战斗帧) → 命中(目标受击) → 撤回原位。
  * 敌人施法（fight.c 4660-4717）：前移(+36,+18)→(+48,+24) → 施法帧区 → 攻击帧区。
  * 敌人死亡（用户对照原版确认）：不变黑；受击/攻击等动作序列播完后
- * 原地直接渐隐约 0.6s 消失（不能用 visible 隐藏，MZ 的 updateVisibility 每帧会用
+ * 按原版 FadeScene 的 12×6×16ms 渐隐（MZ 的 updateVisibility 每帧会用
  * isSpriteVisible() 重置 visible，必须驱动 opacity）。
  *
  * 我方角色固定帧号（F.MKF 战斗精灵）：
  *   0 常态  1 睡眠/濒死  2 死亡  3 防御  4 受击  5 施法/用物品姿势
- *   6 法术释放  7 攻击蓄力  8 攻击姿势1  9 攻击姿势2  10 胜利
+ *   6 法术释放  7 攻击蓄力  8 攻击姿势1  9 攻击姿势2  10 飞龙探云手（李逍遥、姬三娘）
  * 立绘分组随武器类型切换（原版装备脚本改写 rgwSpriteNumInBattle）：
  *   林月如 剑→组3(默认) / 鞭→组7；阿奴 杖→组5(默认) / 刀→组8，
  *   换装备立即生效，待机/攻击/施法等全部帧序列共用同一分组。
@@ -36,7 +43,7 @@
  *   注：后退量受击与格挡【完全相同】，iCoverIndex != -1（被队友掩护）时才走另一套。
  * 我方施法（fight.c 2363-2444）：前移4小步(共-30,-12) → 帧5吟唱(约10战斗帧) → 帧6释放。
  * 我用物品（fight.c 2289-2335）：前移(-45,-21) → 帧5 → 目标颜色闪烁。
- * 我方受击（fight.c 4861-5125）：帧4 + 击退(+30,+15再归位) + 红色闪烁；
+ * 我方受击（fight.c 4861-5125）：帧4，物理分两步、仙术分三步击退，同色提亮；
  *   死亡后固定帧2；濒死(HP < min(100, maxHP/5)，fight.c 47-48)固定帧1。
  *
  * 受击/格挡表现链：palBattle.js 为了去掉 "Miss"/伤害文字，把 displayMiss /
@@ -55,10 +62,14 @@
 (() => {
     const PalBattleAnim = (window.PalBattleAnim = {});
     const PalBattleCore = window.PalBattleCore;
+    const options = window.PluginManager?.parameters("palBattleAnim");
+    PalBattleAnim.mateHitImages = JSON.parse(options?.mateHitImages || "[]");
 
     // 战斗全局速度倍率：window.PAL98_SPEED（默认 1 = 原版速度；控制台输入 PAL98_SPEED = 0.5 放慢一倍，随时可调）
     if (window.PAL98_SPEED == null) window.PAL98_SPEED = 1;
     const battleMs = () => 40 / (window.PAL98_SPEED || 1); // 原版战斗帧 1000/25 (battle.h BATTLE_FPS=25)
+    // battle.c PAL_BattleFadeScene 的十二轮六步，每步 16ms。
+    PalBattleAnim.fadeMs = () => 12 * 6 * 16 / (window.PAL98_SPEED || 1);
     const GUARD_STATE_ID = 2;
     const SLEEP_STATES = [10, 19]; // 昏睡3/昏睡5
     const PARA_STATES = [4, 5, 7]; // 定身5/定身4/定身
@@ -67,7 +78,7 @@
     // 我方固定帧号
     const AF = {
         IDLE: 0, SLEEP: 1, DEAD: 2, GUARD: 3, HURT: 4,
-        CHANT: 5, CAST: 6, PREP: 7, ATK1: 8, ATK2: 9, WIN: 10
+        CHANT: 5, CAST: 6, PREP: 7, ATK1: 8, ATK2: 9, STEAL: 10
     };
 
     //=============================================================================
@@ -99,7 +110,7 @@
     // 队友掩护的走位与时长（fight.c 5012-5027 / 5090-5098）
     //   offset  掩护者站到「受击者脚底 -24,-12」PAL 单位（fight.c 5018-5021）
     //   nudge   命中瞬间掩护者再 (+4,+2) PAL（fight.c 5095-5097）—— 已并入 hold 前
-    //   enemyRecoil 敌人被挡下的反震 (-10,-8) PAL，持续 1 战斗帧（fight.c 5092-5094）
+    //   enemyRecoil 敌人被挡下的反震 (-10,-8) PAL，持续至撤回（fight.c 5092-5094）
     //=============================================================================
     const PAL98_COVER = window.PAL98_COVER = {
         offset: [24, 12],      // PAL 单位
@@ -118,7 +129,8 @@
     // 每个角色战斗精灵的实际帧文件数（img/sv_actors/<id>-*.png 盘点结果）
     const ACTOR_FRAMES = {
         1: 11, 2: 10, 3: 10, 4: 10, 5: 10, 6: 10, 7: 10, 8: 10, 9: 10,
-        10: 11, 11: 4, 12: 13, 13: 2, 14: 6, 15: 2, 16: 5, 17: 3, 18: 5, 19: 7
+        10: 11, 11: 4, 12: 13, 13: 2, 14: 6, 15: 2, 16: 5, 17: 3, 18: 5, 19: 7,
+        22: 11, 23: 10, 24: 10 // 姬三娘、柳媚娘、天鬼皇
     };
 
     // 武器类型决定战斗立绘分组（原版装备脚本改写 rgwSpriteNumInBattle）：
@@ -222,16 +234,38 @@
     //   {frame:n} 设置帧  {wait:ms} 等待  {moveAbs:[dx,dy],ms} 相对 home 的绝对位移
     //=============================================================================
 
+    function clearMateHit(sprite) {
+        const fx = sprite._palMateHit;
+        if (!fx) return;
+        sprite._palMateHit = null;
+        fx.parent?.removeChild(fx);
+        fx.destroy();
+    }
+
     PalBattleAnim.runSeq = function (sprite, steps) {
+        clearMateHit(sprite);
+        sprite._palDiscreteMotion = steps.some(step => step.snap);
         sprite._palSeq = steps;
+        sprite._palSeqStart = now();
     };
 
     function updateSeq(sprite, dtMs) {
         const seq = sprite._palSeq;
         if (!seq || seq.length === 0) return;
-        let guard = 32;
+        if (sprite._palSeqStart != null) {
+            dtMs = Math.min(dtMs, now() - sprite._palSeqStart);
+            sprite._palSeqStart = null;
+        }
+        let guard = 64;
         while (seq.length > 0 && guard-- > 0) {
             const step = seq[0];
+            if (step.until && !step.until()) return;
+            if (step.impact) {
+                // 等战斗管理器在命中点一次结算所有目标。特效播放期间也保持施术末帧。
+                step.impact.ready = true;
+                if (step.impact.hitAt == null) return;
+                dtMs = 0;
+            }
             if (step.spell) {
                 // 法术特效步骤：在施法序列的释放点触发目标身上的法术动画
                 //（palBattleMagic.js 播放；未加载该插件时跳过）
@@ -242,6 +276,8 @@
             if (step.wait) {
                 step._t = (step._t || 0) + dtMs;
                 if (step._t >= step.wait) {
+                    // 连续短停顿只消耗一次本渲染帧的时间。保留超出的毫秒给下一步。
+                    if (sprite._palDiscreteMotion) dtMs = step._t - step.wait;
                     seq.shift();
                     continue;
                 }
@@ -250,6 +286,15 @@
             if (step.frame !== undefined) {
                 if (sprite._mainSprite) setActorFrame(sprite, step.frame);
                 else setEnemyFrame(sprite, step.frame);
+            }
+            if (step.snap) {
+                sprite.startMove(step.snap[0], step.snap[1], 0);
+                sprite.updatePosition();
+            }
+            if (step.run) step.run();
+            if (step.flashTarget) {
+                step.flashTarget._palFlashFrom = now();
+                step.flashTarget._palFlashUntil = step.flashTarget._palFlashFrom + battleMs();
             }
             if (step.moveAbs) {
                 sprite.startMove(step.moveAbs[0], step.moveAbs[1], ticks(step.ms || 0));
@@ -301,10 +346,11 @@
             if (sp._palSeq && sp._palSeq.length > 0) return true; // ①
             const b = sp._battler;
             if (!b) continue;
-            if (b._palFlashUntil && t < b._palFlashUntil) return true; // ②
-            if (b._palHurtAt && t - b._palHurtAt < 6 * battleMs()) return true; // ③
-            if (b.isDead && b.isDead() &&
-                sp._palDeathAt && sp.opacity > 0) return true; // ④
+            if (b._palFlashUntil && t < b._palFlashUntil) return true;
+            if (b._palHurtAt && t - b._palHurtAt < 6 * battleMs()) return true;
+            if (t < b._palPostMagicUntil) return true;
+            // 敌人精灵若先于攻击者更新，收招和启动渐隐之间会隔一个渲染帧。
+            if (sp._enemy && b.isDead() && (!sp._palDeathAt || sp.opacity > 0)) return true;
         }
         return false;
     };
@@ -312,6 +358,7 @@
     const _battleManagerIsBusy = BattleManager.isBusy;
     BattleManager.isBusy = function () {
         if (_battleManagerIsBusy.call(this)) return true;
+        if (this._palSpellRestUntil > now()) return true;
         const ss = this._spriteset;
         if (!ss || !ss.isPalSequenceBusy) return false;
         // 行动阶段且尚有目标未结算：放行结算。伤害必须在挥砍【命中帧】附近结算，
@@ -321,7 +368,9 @@
         // 命中表现的绝对时刻由 hitAt()（行动开始时刻 + 帧数估算）锚定，与结算
         // 发生在哪一帧解耦。序列/受击/渐隐忙闲只用于"回合阶段"卡下一个行动者
         // 出手（fight.c 整场严格串行：前一手收招完毕才轮到下一个）。
-        if (this._phase === "action" && this._targets && this._targets.length > 0) return false;
+        // 飞龙探云手没有 FIRE 特效。等探手归位才结算，免得偷取提示先于动作。
+        if (this._phase === "action" && this._targets && this._targets.length > 0 &&
+            !this._action?._palWaitForSteal) return false;
         return ss.isPalSequenceBusy();
     };
 
@@ -379,40 +428,136 @@
     //=============================================================================
 
     // 敌人普攻（fight.c 4987-5130）
-    PalBattleAnim.buildEnemyAttack = function (sprite, meta, targetSprite) {
-        const steps = [];
-        // 前摇：施法帧区，每帧 2 战斗帧
+    // 攻击者驱动受击方，避免两个精灵分别计时，或因为更新顺序不同差一帧。
+    function snap(sp, x, y) {
+        if (!sp) return;
+        sp.startMove(x, y, 0);
+        sp.updatePosition();
+    }
+
+    function pose(sp, frame) {
+        if (!sp) return;
+        sp._palResponseFrame = frame;
+        if (frame != null) setActorFrame(sp, frame);
+        else sp.updateFrame();
+    }
+
+    function highlight(sp, on) {
+        if (!sp) return;
+        if (sp._battler) sp._battler._palFlashUntil = 0;
+        sp._palFlashing = on;
+        sp.setColorTone(on ? PalBattleAnim.HIT_TONE : [0, 0, 0, 0]);
+    }
+
+    // fight.c 4932–5147。第二次行动是独立队列槽，不能在一次行动中再复制一轮。
+    PalBattleAnim.buildEnemyAttack = function (sprite, meta, ts) {
+        const action = sprite._palCastAction;
+        const enemy = sprite._enemy;
+        const target = ts?._actor;
+        const m = action._palEnemyMotion;
+        const se = window.PalBattleSe;
+        const { coverer, blocked } = m.defense;
+        const cs = coverer && PalBattleAnim.spriteOf(coverer);
+        const ex = ts ? ts.x - 44 * 3 - sprite._homeX : 0;
+        const ey = ts ? ts.y - 16 * 3 - sprite._homeY : 0;
+        const startX = ts?._offsetX || 0, startY = ts?._offsetY || 0;
+        const cx = cs ? ts.x - PAL98_COVER.offset[0] * 3 - cs._homeX : 0;
+        const cy = cs ? ts.y - PAL98_COVER.offset[1] * 3 - cs._homeY : 0;
+        const ms = battleMs();
+        const steps = [{ run: () => se?.play(se.attackStart(enemy, action)) }];
         for (let i = 0; i < meta.magic; i++) {
-            steps.push({ frame: meta.idle + i }, { wait: 2 * battleMs() });
+            steps.push({ frame: meta.idle + i }, { wait: 2 * ms });
         }
-        // 前移 (3-施法帧数) 步，每步 (-2,-1) PAL 单位
-        const appr = Math.max(0, 3 - meta.magic);
-        if (appr > 0) {
-            steps.push({ moveAbs: [-appr * 6, -appr * 3], ms: appr * battleMs() });
+        for (let i = 1; i <= 3 - meta.magic; i++) {
+            steps.push({ snap: [-6 * i, -3 * i] }, { wait: ms });
         }
-        steps.push({ wait: battleMs() });
-        // 跳到目标旁 (目标x-132, 目标y-48)
-        let ex = 0, ey = 0;
-        if (targetSprite) {
-            ex = targetSprite.x - 132 - sprite._homeX;
-            ey = targetSprite.y - 48 - sprite._homeY;
-        }
+        steps.push({ run: () => se?.play(se.enemy(enemy, "act")) }, { wait: ms },
+            { snap: [ex, ey], run() {
+                if (cs) {
+                    pose(cs, AF.GUARD);
+                    snap(cs, cx, cy);
+                } else if (blocked) pose(ts, AF.GUARD);
+            } });
         if (meta.attack === 0) {
-            // 无攻击帧区：用待机最后一帧
-            steps.push({ frame: meta.idle - 1, moveAbs: [ex, ey], ms: 30 }, { wait: 2 * battleMs() });
+            steps.push({ frame: meta.idle - 1 }, { wait: 2 * ms });
         } else {
-            // 攻击帧区 [idle+magic-1, idle+magic+attack-1]，每帧 actWait 战斗帧
             for (let i = 0; i <= meta.attack; i++) {
-                steps.push({
-                    frame: Math.min(meta.idle + meta.magic + i - 1, meta.pngs - 1),
-                    moveAbs: [ex, ey], ms: 30
-                }, { wait: meta.actWait * battleMs() });
+                steps.push({ frame: meta.idle + meta.magic + i - 1 }, { wait: meta.actWait * ms });
             }
         }
-        // 撤回原位、恢复待机
-        steps.push({ moveAbs: [0, 0], ms: 2 * battleMs() }, { frame: 0 }, { wait: battleMs() });
+        steps.push({ impact: m }, { run() {
+            if (!coverer && !blocked) {
+                pose(ts, AF.HURT);
+                highlight(ts, true);
+            }
+            se?.play(coverer || blocked ? se.actor(coverer || target, "coverSound") : se.enemy(enemy, "call"));
+        } }, { wait: ms }, { run() {
+            highlight(ts, false);
+            if (cs) {
+                snap(sprite, ex + PAL98_COVER.enemyRecoil[0] * 3, ey + PAL98_COVER.enemyRecoil[1] * 3);
+                snap(cs, cx + 12, cy + 6);
+            } else snap(ts, startX + 24, startY + 12);
+        } }, { wait: ms }, { run() {
+            if (target?.hp === 0) se?.play(se.actor(target, "deathSound"));
+            if (!cs) snap(ts, startX + 30, startY + 15);
+        } }, { wait: 3 * ms }, { snap: [0, 0], frame: 0 }, { wait: ms },
+        { run() {
+            pose(ts, null);
+            m.freeze = false;
+            sprite._palIdleT = 0;
+        } }, { wait: 5 * ms }, { run() {
+            snap(ts, startX, startY);
+            if (cs) {
+                snap(cs, 0, 0);
+                pose(cs, null);
+            }
+            if (target && !coverer && !blocked) PalBattleCore.applyEquivItem(action, target);
+        } });
         return steps;
     };
+
+    // 敌人混乱时只取三次中点，接三帧打击特效、PostMagicAnim、停五帧再归位。
+    function enemyMateAttack(sprite, ts, motion) {
+        const steps = [];
+        const ms = battleMs();
+        // 原版 pos 不含绘制时的混乱抖动。每步先在 320 坐标系做整数除法。
+        const tx = ts._homeX + ts._offsetX, ty = ts._homeY + ts._offsetY;
+        let x = sprite._homeX, y = sprite._homeY;
+        for (let i = 0; i < 3; i++) {
+            x = Math.floor((x + tx) / 6) * 3;
+            y = Math.floor((y + ty) / 6) * 3;
+            steps.push({ snap: [x - sprite._homeX, y - sprite._homeY] }, { wait: ms });
+        }
+        const names = PalBattleAnim.mateHitImages;
+        if (Array.isArray(names) && names.length === 3 && names.every(Boolean)) {
+            // fight.c 4612–4633。高度取受击者第 0 帧，三张图中心落点保持不变。
+            const first = ImageManager.loadSvEnemy(ts._enemy.battlerName());
+            const frames = names.map(name => ImageManager.loadAnimation(name));
+            const center = Math.floor((x + tx) / 6) * 3;
+            steps.push({ until: () => first.isReady() && frames.every(b => b.isReady()) });
+            for (const bitmap of frames) {
+                steps.push({ run() {
+                    if (!sprite.parent) return;
+                    let fx = sprite._palMateHit;
+                    if (!fx) {
+                        fx = sprite._palMateHit = new Sprite();
+                        fx.scale.set(3);
+                        fx.zIndex = window.PalBattleMagic?.fxZ ?? 9000;
+                        sprite.parent.addChild(fx);
+                    }
+                    fx.bitmap = bitmap;
+                    // 原版奇数宽度向下取整，直接使用 0.5 锚点会产生半像素。
+                    fx.x = center - Math.floor(bitmap.width / 2) * 3;
+                    fx.y = ty + (10 - Math.floor(first.height / 3) - bitmap.height) * 3;
+                } }, { wait: ms });
+            }
+            steps.push({ run: () => clearMateHit(sprite) });
+        } else {
+            steps.push({ wait: 3 * ms });
+        }
+        steps.push({ impact: motion }, { wait: 9 * ms }, { snap: [0, 0] }, { wait: 2 * ms });
+        return steps;
+    }
 
     // 本次施法的特效时序（取自 palBattleMagic 的同一张仙术表）
     //   fireDelay : 特效播到第几帧，施法者才切释放动作（fight.c 2932-2938）
@@ -425,6 +570,7 @@
         const meta = item && window.PalBattleCore ? PalBattleCore.parseMeta(item) : null;
         if (!M || !meta) return { fireDelay: 0, frameMs: 40, duration: 0 };
         return {
+            mid: meta.mid,
             fireDelay: M.fireDelay(meta),
             frameMs: M.frameMs(meta),
             duration: M.effectDuration(meta)
@@ -441,64 +587,116 @@
     //   旧实现一律按 fireDelay==0 且把攻击帧区放在特效之后，
     //   → fireDelay>0 的仙术（mid 10/21/23/30/45/55/58/70…）释放动作早了 fireDelay 帧。
     PalBattleAnim.buildEnemyMagic = function (sprite, meta) {
-        const steps = [];
+        const action = sprite._palCastAction;
+        const m = action._palEnemyMotion;
+        const enemy = sprite._enemy;
+        const se = window.PalBattleSe;
         const tm = PalBattleAnim.spellTiming(sprite);
-        const atk = i => Math.min(meta.idle + meta.magic + i, meta.pngs - 1);
-        // 前移 +12,+6 再 +4,+2（PAL 单位 ×3）
-        steps.push({ moveAbs: [36, 18], ms: battleMs() }, { wait: battleMs() });
-        steps.push({ moveAbs: [48, 24], ms: battleMs() }, { wait: battleMs() });
-        // 施法帧区（吟唱，fight.c 4697-4701）；无吟唱帧区时原版 delay 1 帧
-        if (meta.magic > 0) {
-            for (let i = 0; i < meta.magic; i++) {
-                steps.push({
-                    frame: Math.min(meta.idle + i, meta.pngs - 1)
-                }, { wait: meta.actWait * battleMs() });
-            }
-        } else {
-            steps.push({ wait: battleMs() });
+        const ms = battleMs();
+        const steps = [
+            { snap: [36, 18] }, { wait: ms }, { snap: [48, 24] }, { wait: ms },
+            { run: () => se?.play(se.enemy(enemy, "mag")) }
+        ];
+        for (let i = 0; i < meta.magic; i++) {
+            steps.push({ frame: meta.idle + i }, { wait: meta.actWait * ms });
         }
-
-        if (tm.fireDelay <= 0) {
-            // 攻击帧区先整段播完（原版 i-1 起步），再进特效
+        if (!meta.magic) steps.push({ wait: ms });
+        if (!tm.fireDelay) {
             for (let i = 0; i <= meta.attack; i++) {
-                steps.push({ frame: atk(i - 1) }, { wait: meta.actWait * battleMs() });
+                steps.push({ frame: meta.idle + meta.magic + i - 1 }, { wait: meta.actWait * ms });
             }
-            steps.push({ spell: true });
-            if (tm.duration > 0) steps.push({ wait: tm.duration });
-        } else {
-            // 特效先起，fireDelay 帧后敌人开始挥招，与特效并行播 attack 帧
-            steps.push({ spell: true });
-            steps.push({ wait: tm.fireDelay * tm.frameMs });
-            for (let j = 0; j < meta.attack; j++) {
-                steps.push({ frame: atk(j) }, { wait: meta.actWait * battleMs() });
-            }
-            // 攻击帧区播完但特效未完时，敌人停在末帧等特效（原版循环里不再变帧）
-            const rest = tm.duration - (tm.fireDelay + meta.attack) * tm.frameMs;
-            if (rest > 0) steps.push({ wait: rest });
         }
-        steps.push({ moveAbs: [0, 0], ms: 2 * battleMs() }, { frame: 0 }, { wait: battleMs() });
+        const victims = [...new Set(enemy._palTargets.filter(t => t?.isActor()))];
+        const single = (window.PalBattleMagic?.magicEntry({ mid: tm.mid })?.[1] ?? 0) === 0;
+        steps.push({ run() {
+            m.guards = new Map();
+            m.hp = new Map();
+            for (const a of victims) {
+                m.hp.set(a, a.hp);
+                const guard = PalBattleCore.rollMagicAutoDefend(a);
+                m.guards.set(a, guard);
+                if (guard) pose(PalBattleAnim.spriteOf(a), AF.GUARD);
+            }
+        } }, { spell: true }, { impact: m });
+        // fight.c 4850–4909。单体即使状态未命中也摆受击帧，群体只动 HP 改变者。
+        const hit = [];
+        steps.push({ run() {
+            for (const a of victims) {
+                const sp = PalBattleAnim.spriteOf(a);
+                if (a.hp === 0 && m.hp.get(a) > 0 && PalBattleCore.signedBase(PalBattleCore.parseMeta(action.item())) > 0) {
+                    se?.play(se.actor(a, "deathSound"));
+                }
+                if (sp && (single || m.hp.get(a) !== a.hp)) {
+                    hit.push(sp);
+                    pose(sp, AF.HURT);
+                    highlight(sp, true);
+                }
+            }
+        } }, { wait: ms });
+        for (let i = 1; i < 5; i++) {
+            steps.push({ run() {
+                for (const sp of hit) {
+                    snap(sp, sp._offsetX + (8 >> i) * 3, sp._offsetY + (4 >> i) * 3);
+                    if (i === 3) highlight(sp, false);
+                }
+            } }, { wait: ms });
+        }
+        steps.push({ frame: 0, snap: [0, 0] }, { wait: ms }, { run() {
+            sprite._palIdleT = 0;
+            m.freeze = false;
+            for (const a of victims) {
+                const sp = PalBattleAnim.spriteOf(a);
+                snap(sp, 0, 0);
+                pose(sp, null);
+            }
+        } });
         return steps;
     };
 
-    // 我方普攻（fight.c 2076-2127：落点=目标右下方 +64,+20 PAL单位，挥砍时再前移 -26,-6）
-    // 本项目世界坐标为 816px 宽（PAL 320 的 2.55 倍），+64,+20 ≈ +163,+51；
-    // 为贴脸手感取 +150,+42，挥砍两段再前移共 -82,-18（原版 -26,-6 的 ×3  sprite 比例近似）。
-    // multiTarget（全体攻击武器）：角色只从站位向前(-45,-18)探身原地挥砍（fight.c 2080-2093）。
-    PalBattleAnim.buildActorAttack = function (sprite, targetSprite, multiTarget) {
-        const steps = [{ frame: AF.PREP }, { wait: 4 * battleMs() }];
-        if (multiTarget) {
-            steps.push({ frame: AF.ATK1, moveAbs: [-45, -18], ms: 4 * battleMs() }, { wait: 2 * battleMs() });
-            steps.push({ frame: AF.ATK2 }, { wait: 3 * battleMs() });
-        } else if (targetSprite) {
-            const dx = targetSprite.x + 150 - sprite._homeX;
-            const dy = targetSprite.y + 42 - sprite._homeY;
-            steps.push({ frame: AF.ATK1, moveAbs: [dx, dy], ms: 5 * battleMs() }, { wait: 2 * battleMs() });
-            steps.push({ frame: AF.ATK1, moveAbs: [dx - 34, dy - 8], ms: battleMs() }, { wait: battleMs() });
-            steps.push({ frame: AF.ATK2, moveAbs: [dx - 82, dy - 18], ms: battleMs() }, { wait: 3 * battleMs() });
-        } else {
-            steps.push({ frame: AF.ATK1 }, { wait: 2 * battleMs() }, { frame: AF.ATK2 }, { wait: 3 * battleMs() });
+    // fight.c 2076–2220 直接写坐标，只有第一次出手有 4 帧准备动作。
+    PalBattleAnim.buildActorAttack = function (sprite, targetSprite, multiTarget, round = 0, repeats = 1) {
+        const steps = round ? [] : [{ frame: AF.PREP }, { wait: 4 * battleMs() }];
+        const actor = sprite?._actor;
+        const enemy = targetSprite?._enemy;
+        const slot = enemy?._palSlot ?? enemy?.index() ?? 0;
+        const dist = !multiTarget && slot >= 3 ? (slot - (actor?.index() ?? 0)) * 8 : 0;
+        const dualAll = multiTarget && repeats > 1;
+        let x = 0, y = 0;
+        if (dualAll) {
+            x = round ? -60 : -24;
+            y = round ? -36 : -12;
+        } else if (multiTarget || targetSprite) {
+            x = (multiTarget ? 450 : targetSprite.x) + (64 - dist) * 3 - sprite._homeX;
+            y = (multiTarget ? 300 : targetSprite.y) + (20 + dist) * 3 - sprite._homeY;
         }
-        steps.push({ moveAbs: [0, 0], ms: 5 * battleMs() });
+        // 上一刀击退后的目标位置要到整套攻击结束才复原。
+        if (!multiTarget && round) { x -= 18 * round; y -= 9 * round; }
+        const victims = multiTarget
+            ? [...new Set(actor?._palTargets || [])].map(PalBattleAnim.spriteOf).filter(Boolean)
+            : targetSprite ? [targetSprite] : [];
+        const ms = battleMs();
+        const action = sprite._palCastAction;
+        steps.push({frame: AF.ATK1, snap: [x,y], run() {
+            window.PalBattleSe?.shout(actor, action, round);
+        }}, {wait: 2 * ms});
+        if (!dualAll) { x -= 30; y -= 6; }
+        steps.push({snap: [x,y]}, {wait: ms}, {frame: AF.ATK2, run: () => window.PalBattleSe?.weapon(actor)},
+            {wait: ms}, {run: () => victims.forEach(sp => highlight(sp, true))},
+            {wait: ms}, {snap: [x+6,y+3]}, {wait: ms});
+        // fight.c 2222–2261。单攻 X/Y 累加，全攻只改 X。
+        for (const dx of [-8, 4, -2]) {
+            steps.push({run() {
+                for (const sp of victims) {
+                    if (dx === -8) highlight(sp, false);
+                    snap(sp, sp._offsetX + dx * 3, sp._offsetY + (multiTarget ? 0 : dx * 1.5));
+                }
+            }}, {wait: ms});
+        }
+        if (multiTarget) steps.push({wait: 4 * ms});
+        if (round + 1 === repeats) {
+            steps.push({frame: AF.IDLE, snap: [0,0], run: () => victims.forEach(sp => snap(sp, 0, 0))},
+                {wait: 3 * ms});
+        }
         return steps;
     };
 
@@ -512,24 +710,41 @@
         return 1;
     };
 
-    // 组装我方攻击序列（支持二次攻击：两轮完整的冲刺-挥砍-撤回）
-    // ⚠ _palTargets 里同一目标会按 numRepeats 重复出现（MZ 用 repeatTargets 实现
-    // 攻击次数+，双龙剑/玄冥宝刀打单体时 = [敌, 敌]）——multi 必须按【去重后】的
-    // 目标数判定，否则双击武器会被误判成"全体攻击"而走原地探身分支（只挪一小步）。
     PalBattleAnim.runActorAttack = function (actor, sprite) {
-        const seen = new Set();
-        const targets = (actor._palTargets || []).filter(t =>
-            t && t.isAlive && t.isAlive() && !seen.has(t) && seen.add(t));
-        const multi = targets.length > 1;
+        // 普攻的命中/闪烁要跟【挥砍序列】对齐，而不是跟行动开场对齐。
+        // 行动开场到 Window_BattleLog 真正调用 performAction 之间会经过
+        // performActionStart / waitForMovement 等日志步；帧率越低这段延迟越大。
+        // 旧逻辑用开场时刻 + 固定 7 帧估算，慢帧时估算命中早已过去，敌人的
+        // 受击提亮窗口在 performDamage 之前就结束了 —— 表现为闪白时有时无/卡顿。
+        actor._palAttackStartAt = performance.now();
+        if (sprite) sprite._palAttackStartAt = actor._palAttackStartAt;
+        const targets = [...new Set((actor._palTargets || []).filter(Boolean))];
+        const multi = PalBattleAnim.isAttackAll(actor) || targets.length > 1;
         const tSprite = multi ? null : PalBattleAnim.spriteOf(targets[0]);
         const repeats = PalBattleAnim.attackRepeats(actor);
         const steps = [];
         for (let t = 0; t < repeats; t++) {
-            steps.push(...PalBattleAnim.buildActorAttack(sprite, tSprite, multi));
-            if (t < repeats - 1) steps.push({ wait: 2 * battleMs() });
+            steps.push(...PalBattleAnim.buildActorAttack(sprite, tSprite, multi, t, repeats));
         }
         PalBattleAnim.runSeq(sprite, steps);
     };
+
+    // 飞龙探云手（fight.c 5218-5250）：切专用帧，五步探取，停三帧再归位。
+    function buildStealSteps(sprite, target) {
+        const enemy = target._enemy;
+        const offset = ((enemy._palSlot ?? enemy.index()) - sprite._actor.index()) * 8;
+        let x = target.x + (64 - offset) * 3 - sprite._homeX;
+        let y = target.y + (22 + offset) * 3 - sprite._homeY;
+        const steps = [{ frame: AF.STEAL, snap: [x, y] }, { wait: battleMs() }];
+        for (let i = 0; i < 5; i++) {
+            x -= (8 + i) * 3;
+            y -= 12;
+            steps.push({ snap: [x, y], flashTarget: i === 4 ? enemy : null }, { wait: battleMs() });
+        }
+        steps.push({ snap: [x - 3, y] }, { wait: 3 * battleMs() },
+                   { frame: AF.IDLE, snap: [0, 0] }, { wait: battleMs() });
+        return steps;
+    }
 
     // 我方施法（fight.c 2338-2445 吟唱 + 2609-2844 释放）：{ spell:true } 为释放点
     // ⚠ 释放姿势（帧6）的保持时长 = 【特效时长】，不是固定值：
@@ -541,24 +756,55 @@
         const tm = sprite ? PalBattleAnim.spellTiming(sprite) : null;
         const hold = tm && tm.duration > 0 ? tm.duration : 4 * battleMs();
         const steps = [];
-        // 前移 4 小步，每步 -(4-i) PAL（×3 像素）、各占 1 战斗帧（fight.c 2363-2370）。
-        // 每步都要 wait：原版释放点 = 4+2+10 = 16 帧（castOffset 640ms），缺步会整体提前。
-        for (let i = 0; i < 4; i++) {
-            steps.push({ moveAbs: [-(4 - i) * 3, -Math.round((4 - i) / 2 * 3)], ms: battleMs() },
-                       { wait: battleMs() });
+        // 每步都在前一步的基础上扣坐标，Y 按 C 的整数除法逐步取整。
+        const actor = sprite?._actor;
+        const summon = tm && window.PalBattleMagic?.magicEntry({mid: tm.mid})?.[1] === 9;
+        const ms = battleMs();
+        let x = 0, y = 0;
+        for (let i = 4; i > 0; i--) {
+            x -= i * 3;
+            y -= Math.floor(i / 2) * 3;
+            steps.push({snap: [x, y]}, {wait: ms});
+        }
+        steps.push({wait: 2 * ms}, {frame: AF.CHANT, run() {
+            const se = window.PalBattleSe;
+            if (!summon) se?.play(se.actor(actor, "magicSound"));
+        }}, {wait: (summon ? 1 : 11) * ms});
+        // PreMagicAnim 末尾停一帧。常规攻防仙术在切换释放姿势后再停一帧。
+        if (!summon && tm?.duration) steps.push({frame: AF.CAST}, {wait: ms});
+        steps.push({ spell: true });
+        if (tm?.mid === 98 && ["1", "22"].includes(PalBattleAnim.actorFrameBase(sprite._actor))) {
+            const target = PalBattleAnim.spriteOf(sprite._actor._palTargets?.[0]);
+            if (target?._enemy) {
+                sprite._palCastAction._palWaitForSteal = true;
+                return steps.concat(buildStealSteps(sprite, target));
+            }
         }
         steps.push(
-            { wait: 2 * battleMs() },                       // fight.c 2372
-            { frame: AF.CHANT }, { wait: 10 * battleMs() }, // 吟唱（帧5 + 10 帧手部光效）
-            { spell: true },                                // 释放点：法术动画自此开始
             { frame: AF.CAST }, { wait: hold },             // 释放（帧6，保持到特效播完）
-            { moveAbs: [0, 0], ms: 4 * battleMs() }
+            { snap: [0, 0] }
         );
         return steps;
     };
 
     // 我用物品（fight.c 2289-2335）
-    PalBattleAnim.buildActorItem = function () {
+    PalBattleAnim.buildActorItem = function (sprite) {
+        const action = sprite?._palCastAction;
+        if (action && !action._palThrow && sprite._actor._palTargets?.length) {
+            const motion = action._palItemMotion = {};
+            const targets = action.isForAll() ? $gameParty.battleMembers() : sprite._actor._palTargets;
+            return [
+                { wait: 4 * battleMs() },
+                { frame: AF.CHANT, snap: [-45, -21], run() {
+                    window.PalBattleSe?.play(28);
+                    window.PalBattleMagic?.startRamp(targets, "item");
+                } },
+                { wait: 13 * battleMs() },
+                { impact: motion },
+                { until: () => $gameTroop._palHideOpacity == null },
+                { frame: AF.IDLE, snap: [0, 0] }, { wait: 8 * battleMs() }
+            ];
+        }
         return [
             { wait: 4 * battleMs() },
             { frame: AF.CHANT, moveAbs: [-45, -21], ms: battleMs() },
@@ -580,20 +826,12 @@
         _Sprite_Enemy_update.call(this);
         updateSeq(this, dt);
         const b = this._enemy;
-        // 被队友挡下时的反震（fight.c 5092-5094：pos -= (10,8)，持续 1 战斗帧）
-        if (b && b._palRecoilAt) {
-            const e = t - b._palRecoilAt;
-            if (e >= 0 && e < battleMs()) {
-                this.x += PAL98_COVER.enemyRecoil[0] * 3;
-                this.y += PAL98_COVER.enemyRecoil[1] * 3;
-            }
-        }
         const dead = !!(b && b.isDead && b.isDead());
         // 死亡表现（原地渐隐）启动条件对齐原版 PostActionCheck：等全场动作序列
         // 与法术特效全部播完再开始（原版在行动收尾才撤走尸体，数字已飘了大半）。
         // 此前只查受害者自己的序列（受害者没在演动作 → 恒不忙），渐隐从伤害
         // 结算帧就开始，数字还没出敌人就没了。
-        const deathFading = dead && !PalBattleAnim.anySequenceBusy() &&
+        const deathFading = dead && !(t < b._palPostMagicUntil) && !PalBattleAnim.anySequenceBusy() &&
             !(window.PalBattleMagic && PalBattleMagic.isEffectPlaying());
         // 受击提亮（原版 iColorShift=6，fight.c 2201-2227/5080-5088）。注意原版
         // 不是闪红：调色板低 4 位 +6 = 同一色相内提亮 6 阶（palcommon.c RLEBlitWith
@@ -613,16 +851,20 @@
             }
         }
         // 敌人死亡（用户对照原版确认）：不变黑。受击/攻击等动作序列播完后
-        // 原地直接渐隐约 0.6s 消失；动作播完前不动死亡表现（否则受击动画被盖掉）。
+        // 收招后才播死亡音并按 FadeScene 的时长原地消失。
         // 直接驱动 opacity/colorTone（在 updatePosition 之后执行，当帧立即生效；
         // 不依赖 collapse 效果链，中毒死亡等未请求 effect 的路径也能播）。
         if (dead) {
-            this._palFlashing = false;
             if (deathFading) {
-                if (!this._palDeathAt) this._palDeathAt = t;
+                this._palFlashing = false;
+                if (!this._palDeathAt) {
+                    this._palDeathAt = t;
+                    const se = window.PalBattleSe;
+                    se?.play(se.enemy(b, "die"));
+                }
                 const e = t - this._palDeathAt;
-                const k = Math.min(1, e / 600);
-                this.opacity = Math.round(255 * (1 - k));
+                const k = Math.min(1, e / PalBattleAnim.fadeMs());
+                this.opacity = k < 1 ? Math.max(1, Math.round(255 * (1 - k))) : 0;
                 if (!this._palDeathToneReset) {
                     this._palDeathToneReset = true;
                     this.setColorTone([0, 0, 0, 0]); // 清掉残留的受击提亮色调
@@ -649,12 +891,19 @@
             this._palBase = frameBase(b.battlerName());
             const meta = b.enemy && b.enemy() ? enemyAnimMeta(b) : null;
             this._palMaxFrame = meta ? meta.pngs - 1 : 0;
+            // 末帧可能只停 40ms。首次入场和变身时预取这一组，避免挥击时才发起加载。
+            if (this._palBase) {
+                for (let n = 1; n <= this._palMaxFrame + 1; n++) {
+                    ImageManager.loadSvEnemy(this._palBase + "-" + n);
+                }
+            }
         }
         if (!this._palBase) return; // 非 PAL 命名敌人：保持默认图
         const meta = enemyAnimMeta(b);
         if (!meta) return;
         if (PalBattleAnim.isBusy(this)) return; // 动作序列控制中
-        if (b.isDead()) return; // 死亡：半透明升天渐隐由 updateCollapse 驱动
+        if (b.isDead()) return;
+        if (BattleManager._phase === "action" && BattleManager._action?._palEnemyMotion?.freeze) return;
         // 睡眠/定身：固定第 0 帧
         for (const id of SLEEP_STATES) if (b.isStateAffected(id)) return setEnemyFrame(this, 0);
         for (const id of PARA_STATES) if (b.isStateAffected(id)) return setEnemyFrame(this, 0);
@@ -685,6 +934,15 @@
     // Sprite_Actor：状态帧 / 受击击退 / 胜利姿势
     //=============================================================================
 
+    // PAL98 没有 MZ 的头顶大状态动画（States.png 里的 Zzz / 爱心等）。
+    // 原版的状态只通过动作帧（眠/濒死帧1、倒地帧2、防御帧3）、头像染色、
+    // 状态字三者表现。这里保留一个空的 _stateSprite 以满足 MZ 的 setup 调用。
+    Sprite_Actor.prototype.createStateSprite = function () {
+        this._stateSprite = new Sprite();
+        this._stateSprite.setup = function () {};
+        this.addChild(this._stateSprite);
+    };
+
     const _Sprite_Actor_update = Sprite_Actor.prototype.update;
     Sprite_Actor.prototype.update = function () {
         const t = now();
@@ -709,8 +967,10 @@
         // 原版两种情形位移完全相同：都是 (+10,+5) PAL = (+30,+15) px，随后归位。
         if (a && a._palHurtAt && t >= a._palHurtAt && this._palHurtStamp !== a._palHurtAt && a.hp > 0 && !a.isDead()) {
             this._palHurtStamp = a._palHurtAt;
-            this.startMove(PAL98_ANIM.stepBack[0], PAL98_ANIM.stepBack[1], PAL98_ANIM.stepBackFrames);
-            this._palHurtReturnAt = t + PAL98_ANIM.stepBackHoldMs;
+            if (a._palMateHitAt !== a._palHurtAt) {
+                this.startMove(PAL98_ANIM.stepBack[0], PAL98_ANIM.stepBack[1], PAL98_ANIM.stepBackFrames);
+                this._palHurtReturnAt = t + PAL98_ANIM.stepBackHoldMs;
+            }
         }
         if (this._palHurtReturnAt && t > this._palHurtReturnAt && !PalBattleAnim.isBusy(this)) {
             this.startMove(0, 0, PAL98_ANIM.returnFrames);
@@ -726,30 +986,12 @@
             this.startMove(0, 0, PAL98_ANIM.returnFrames);
             this._palDodgeReturnAt = 0;
         }
-        // 队友掩护（fight.c 5012-5027）：挪到受击者身前 + 防御姿势，随后归位。
-        // _palCoverAt 支持未来时刻 —— 让掩护者刚好在敌人落刀那一刻到位。
-        if (a && a._palCoverAt && t >= a._palCoverAt &&
-            this._palCoverStamp !== a._palCoverAt && a.hp > 0 && !a.isDead()) {
-            this._palCoverStamp = a._palCoverAt;
-            this.startMove(a._palCoverX || 0, a._palCoverY || 0, ticks(PAL98_COVER.inMs));
-            if (a._palCoverSe) {
-                PalBattleCore.playPalSe(a._palCoverSe); // rgwCoverSound（fight.c 5014）
-                a._palCoverSe = 0;
-            }
-            this._palCoverReturnAt = t + PAL98_COVER.inMs + PAL98_COVER.holdMs;
-        }
-        if (this._palCoverReturnAt && t > this._palCoverReturnAt && !PalBattleAnim.isBusy(this)) {
-            this.startMove(0, 0, PAL98_ANIM.returnFrames);
-            this._palCoverReturnAt = 0;
-        }
     };
 
     // 项目里 img/sv_actors/ 下的文件【全部】是 PAL 帧组格式（<组>-<帧>.png，如 3-1.png），
     // 不存在 MZ 默认的 SV 立绘。所以"非 PAL 角色回退 MZ 原逻辑"这条分支只会去
     // loadSvActor("Actor1_2") → 404；而 MZ 的 ResourceHandler 一旦失败就调
     // Graphics.printError 弹出 "Failed to load" 错误层，把整个游戏画面挡住。
-    // 初始队伍是 [3,7,8]，姬三娘/柳媚娘的 battlerName 还是 MZ 编辑器默认残留值
-    // （Actor1_2 / Actor1_3）→ 新开游戏第一场战斗就必现。
     // 默认关掉这条回退：立绘留空 + 控制台一条 warn。
     // 哪天真要做 MZ SV 立绘，把开关打开（同时把 battlerName 改成真实存在的文件名）。
     const FALLBACK_SV_ACTOR = false;
@@ -792,9 +1034,13 @@
             return;
         }
         if (PalBattleAnim.isBusy(this)) return; // 动作序列控制中
+        if (this._palResponseFrame != null) return setActorFrame(this, this._palResponseFrame);
+        if (a._palMateHitAt && now() < a._palMateHitAt + 6 * battleMs()) return;
         const t = now();
         let f = AF.IDLE;
-        if (a.isDead()) {
+        if (a.isPalPuppet?.()) {
+            f = AF.IDLE;
+        } else if (a.isDead()) {
             // 倒地时机：击杀伤害在命中时刻（与伤害数字同时）才倒地 ——
             // performDamage 里记下 _palDeathAt = hitAt()（命中帧绝对时刻）。
             // 之前用"全局特效播放中就摆 IDLE"的做法，会让尸体在【任何人】放仙术
@@ -811,8 +1057,6 @@
         // wCurrentFrame = 3（格挡，5023-5027）或 4（受击，5054），虚弱帧1也被覆盖；
         // 命中序列结束后才按 死亡→帧2 / 濒死→帧1 / 原帧 恢复，5108-5116）。
         // 眠/乱/定不会走到这里：canAutoDefend 已排除（fight.c 4975-4985）。
-        } else if (a._palGuardAt && t >= a._palGuardAt && t - a._palGuardAt < PAL98_COVER.guardMs) {
-            f = AF.GUARD; // 队友掩护姿势（fight.c 5016：wCurrentFrame = 3）
         } else if (a._palDodgeAt && t >= a._palDodgeAt && t - a._palDodgeAt < PAL98_ANIM.blockPoseMs) {
             f = AF.GUARD; // 自动格挡姿势（fight.c 5023-5027：wCurrentFrame = 3）
         } else if (a._palMagGuardAt && t >= a._palMagGuardAt &&
@@ -822,7 +1066,8 @@
             f = AF.GUARD;
         } else if (a._palHurtAt && t >= a._palHurtAt && t - a._palHurtAt < 6 * battleMs()) {
             f = AF.HURT; // 受击帧4（fight.c 5054）
-        } else if (SLEEP_STATES.some(id => a.isStateAffected(id)) || a.hp < Math.min(100, a.mhp / 5)) {
+        } else if (SLEEP_STATES.some(id => a.isStateAffected(id)) ||
+            a.hp < Math.min(100, Math.floor(a.mhp / 5))) {
             f = AF.SLEEP; // 昏睡 / 濒死（HP < min(100, maxHP/5)，fight.c 47-48）
         } else if (a.isStateAffected(GUARD_STATE_ID)) {
             f = AF.GUARD;
@@ -836,6 +1081,8 @@
 
     Game_Actor.prototype.performAction = function (action) {
         Game_Battler.prototype.performAction.call(this, action);
+        // 每次动作重新记录挥砍序列起点；非普攻动作清空，避免 hitAt() 用到旧值。
+        this._palAttackStartAt = 0;
         if (!frameBase(this.battlerName())) return; // 客串角色保持默认
         const sprite = PalBattleAnim.spriteOf(this);
         if (!sprite) return;
@@ -845,6 +1092,7 @@
         // （症状：赵灵儿对敌放回梦、林月如对自己放凝神归元，林月如却放回梦）。
         sprite._palCastAction = action;
         if (action.isAttack()) {
+            action._palShoutScheduled = true;
             PalBattleAnim.runActorAttack(this, sprite);
         } else if (action.isGuard()) {
             // 防御姿势由状态（Guard）驱动
@@ -861,7 +1109,7 @@
                 PalBattleAnim.runSeq(sprite, PalBattleAnim.buildActorMagic(sprite));
             }
         } else if (action.isItem()) {
-            PalBattleAnim.runSeq(sprite, PalBattleAnim.buildActorItem());
+            PalBattleAnim.runSeq(sprite, PalBattleAnim.buildActorItem(sprite));
         }
     };
 
@@ -873,12 +1121,14 @@
 
     Game_Actor.prototype.performAttack = function () {
         // 普通攻击与反击（反击也走仙剑挥砍序列，避免默认武器动画清掉行动）
+        this._palAttackStartAt = 0;
         if (!frameBase(this.battlerName())) return;
         const sprite = PalBattleAnim.spriteOf(this);
         if (!sprite) return;
         if (!this._palTargets || this._palTargets.length === 0) {
             this._palTargets = BattleManager._subject ? [BattleManager._subject] : [];
         }
+        sprite._palCastAction = null;
         PalBattleAnim.runActorAttack(this, sprite);
     };
 
@@ -913,6 +1163,8 @@
 
     Window_BattleLog.prototype.displayDamage = function (target) {
         const result = target.result();
+        // 敌方序列已统一驱动格挡、掩护、受击、音效和倒地，不再触发 MZ 的回退。
+        if (BattleManager._phase === "action" && BattleManager._action?._palEnemyMotion && target.isActor()) return;
         // 挨敌方仙术的「自动防御」姿势（fight.c 4719-4757：wCurrentFrame = 3）。
         // 判定与伤害减半都在 PalBattleCore（rollMagicAutoDefend → magicDefendDivisor），
         // 结果随伤害结算缓存到受击者的 _palMagAutoDefend，这里只负责摆帧。
@@ -951,31 +1203,6 @@
         this._palDodgeAt = PalBattleAnim.hitAt();
     };
 
-    //=============================================================================
-    // 队友掩护：掩护者走位 + 防御姿势 + 掩护音效；敌人被挡下的反震
-    // 判定时机由 palBattleCore.Game_Action#apply 决定，这里只做演出
-    //=============================================================================
-
-    PalBattleAnim.runCover = function (enemy, target, coverer) {
-        const cs = PalBattleAnim.spriteOf(coverer);
-        const ts = PalBattleAnim.spriteOf(target);
-        const es = PalBattleAnim.spriteOf(enemy);
-        // 让掩护者刚好在敌人落刀那一刻到位：以命中时刻倒推走位时长
-        const at = (PalBattleAnim.hitAt ? PalBattleAnim.hitAt() : now()) - PAL98_COVER.inMs;
-        if (cs) {
-            const tx = ts ? ts._homeX : cs._homeX;
-            const ty = ts ? ts._homeY : cs._homeY;
-            coverer._palCoverX = tx - PAL98_COVER.offset[0] * 3 - cs._homeX;
-            coverer._palCoverY = ty - PAL98_COVER.offset[1] * 3 - cs._homeY;
-        }
-        coverer._palCoverAt = at;
-        coverer._palGuardAt = at;                       // 防御姿势（帧3）
-        coverer._palCoverSe = PalBattleCore.noteTag(coverer, "coverSound");
-        // 敌人被挡下的反震（fight.c 5092-5094：pos -= (10,8)，1 战斗帧后归位）
-        if (es && enemy) enemy._palRecoilAt = at + PAL98_COVER.inMs;
-        // 受击者：原版完全不动、不变帧（fight.c 5118 / 5088 都在 iCoverIndex==-1 分支里）
-    };
-
     // 闪避不弹“Miss”文字（原版完全没有提示；敌我一致）
     Game_Battler.prototype.shouldPopupDamage = function () {
         const result = this._result;
@@ -994,21 +1221,18 @@
         sprite._palCastAction = action; // 同上：特效取自己的动作，不用全局 _action
         const meta = enemyAnimMeta(this);
         if (!meta) return;
-        const isPalMagic = action.isSkill() && action.item() && PalBattleCore.parseMeta(action.item());
-        if (isPalMagic) {
+        const magic = action.isSkill() && PalBattleCore.parseMeta(action.item());
+        const target = this._palTargets?.[0];
+        const ts = PalBattleAnim.spriteOf(target);
+        if (!target || !ts) return;
+        const motion = action._palEnemyMotion = { freeze: !action._palMateTarget, magic: !!magic };
+        if (magic) {
             PalBattleAnim.runSeq(sprite, PalBattleAnim.buildEnemyMagic(sprite, meta));
+        } else if (action._palMateTarget) {
+            PalBattleAnim.runSeq(sprite, enemyMateAttack(sprite, ts, motion));
         } else {
-            const target = this._palTargets && this._palTargets[0];
-            const tSprite = PalBattleAnim.spriteOf(target);
-            // 二次攻击（特征码34/双击状态）：打两轮完整动画（fight.c 与原版一致），
-            // 每轮的挥砍时长即 swingMs()，第二击伤害数字顺延到第二轮落刀帧
-            const repeats = Math.max(1, Math.min(2, action.numRepeats ? action.numRepeats() : 1));
-            const steps = [];
-            for (let r = 0; r < repeats; r++) {
-                steps.push(...PalBattleAnim.buildEnemyAttack(sprite, meta, tSprite));
-                if (r < repeats - 1) steps.push({ wait: 2 * battleMs() });
-            }
-            PalBattleAnim.runSeq(sprite, steps);
+            motion.defense = PalBattleCore.rollPhysicalDefense(target);
+            PalBattleAnim.runSeq(sprite, PalBattleAnim.buildEnemyAttack(sprite, meta, ts));
         }
     };
 
@@ -1021,9 +1245,15 @@
     Game_Enemy.prototype.performDamage = function () {
         Game_Battler.prototype.performDamage.call(this);
         SoundManager.playEnemyDamage();
+        const action = BattleManager._action;
+        if (action?.isAttack() && BattleManager._subject?.isActor() &&
+            PalBattleAnim.isBusy(PalBattleAnim.spriteOf(BattleManager._subject) || {})) return;
         // 提亮对齐【命中帧】（fight.c:2201-2207：挥砍特效第 1 帧 iColorShift=6）。
         // 仙术由 palBattleMagic 覆盖到特效播完。
-        const t = PalBattleAnim.hitAt();
+        let t = PalBattleAnim.hitAt();
+        const now = performance.now();
+        // 极端慢帧时估算的闪白窗可能已经整体过期；至少不要丢掉本次受击反应。
+        if (t + 5 * battleMs() < now) t = now;
         this._palFlashFrom = t;
         this._palFlashUntil = t + 5 * battleMs(); // 受击提亮
     };
@@ -1085,7 +1315,7 @@
                 hpDamage: r.hpDamage, hpAffected: r.hpAffected,
                 mpDamage: r.mpDamage, missed: r.missed, evaded: r.evaded,
                 physical: r.physical, drain: r.drain,
-                at: PalBattleAnim.hitAt() +
+                at: PalBattleAnim.hitAt() + (BattleManager._action?._palAttackMate ? 2 * battleMs() : 0) +
                     this._palPopupQueue.length * (PalBattleAnim.roundGapMs() || 0) +
                     PalBattleAnim.popupLag()
             });
@@ -1103,25 +1333,10 @@
         return window.PAL98_POPUP_LAG != null ? window.PAL98_POPUP_LAG : 0;
     };
 
-    // 多段攻击相邻两击的【真实】间隔（飘字顺延 / 喊声2 偏移共用）。
-    // 序列时钟由 wait 步驱动 —— moveAbs 是即发即弃的补间，下一步 startMove 会
-    // 覆盖还没跑完的位移，所以第二圈落刀帧距第一圈起点 = 一圈 wait + 圈间 2 帧
-    //（单目标 12 帧 480ms / 全体 11 帧 440ms），比 swingMs 的全序列和快 ~1 个位移。
-    // 取不到（无 sprite / 无目标）或敌方时退回 swingMs()。
+    // 双击第二刀不重复准备动作。2+1 帧靠近、3 帧挥击、3 帧受击。
     PalBattleAnim.roundGapMs = function () {
-        const subject = BattleManager._subject;
-        if (subject && subject.isActor && subject.isActor() &&
-            PalBattleAnim.buildActorAttack) {
-            const seen = new Set();
-            const targets = (subject._palTargets || []).filter(t =>
-                t && t.isAlive && t.isAlive() && !seen.has(t) && seen.add(t));
-            const multi = targets.length > 1;
-            const sprite = PalBattleAnim.spriteOf(subject);
-            if (sprite && (multi || targets.length > 0)) {
-                const tSprite = multi ? null : PalBattleAnim.spriteOf(targets[0]);
-                const steps = PalBattleAnim.buildActorAttack(sprite, tSprite, multi);
-                return steps.reduce((a, s) => a + (s.wait || 0), 0) + 2 * battleMs();
-            }
+        if (BattleManager._subject?.isActor()) {
+            return (PalBattleAnim.isAttackAll(BattleManager._subject) ? 13 : 9) * battleMs();
         }
         return PalBattleAnim.swingMs() || 0;
     };
@@ -1134,16 +1349,9 @@
         if (subject.isEnemy && subject.isEnemy()) {
             const meta = enemyAnimMeta(subject);
             if (!meta) return 0;
-            const target = subject._palTargets && subject._palTargets[0];
-            const steps = PalBattleAnim.buildEnemyAttack(
-                PalBattleAnim.spriteOf(subject), meta, PalBattleAnim.spriteOf(target));
-            return steps.reduce((a, s) => a + (s.wait || 0) + (s.ms || 0), 0);
+            return PalBattleAnim.popupDelay() + 11 * battleMs();
         }
-        // ⚠ 动作序列的时钟由 wait 步驱动（moveAbs 是即发即弃的补间，下一步
-        // startMove 会覆盖在跑的位移）——「第一圈起点 → 第二圈落刀帧」=
-        //   单目标：第一圈 wait(4+2+1+3) + 圈间 2 + 第二圈前缀 wait(4+2+1) = 19 帧
-        //   （按步序列 ms 求和会得到 22 帧，那是位移不互相覆盖的理论值，真实更快）
-        return 19 * battleMs();
+        return PalBattleAnim.roundGapMs();
     };
 
     // 本次行动「命中帧」的绝对时刻（performance.now() 域）。
@@ -1153,36 +1361,37 @@
     // 飘字/提亮会跟着结算帧漂移。palBattleMagic.spellDamageDelay 改为返回
     // "行动开始起算的总时长"后，本函数对仙术/普攻/道具统一成立。
     PalBattleAnim.hitAt = function () {
+        const motion = BattleManager._action?._palEnemyMotion || BattleManager._action?._palItemMotion;
+        if (BattleManager._phase === "action" && motion?.hitAt != null) return motion.hitAt;
         const startAt = (BattleManager._phase === "action" && BattleManager._palActionStartAt) ||
             performance.now();
-        return startAt + (PalBattleAnim.popupDelay() || 0);
+        const subject = BattleManager._subject;
+        const action = BattleManager._action;
+        // 我方普攻：以实际开始挥砍序列的时刻为锚点，命中帧与受击闪白才能重合。
+        const base = (action && action.isAttack && action.isAttack() &&
+            subject && subject.isActor && subject.isActor() && subject._palAttackStartAt)
+            ? subject._palAttackStartAt : startAt;
+        return base + (PalBattleAnim.popupDelay() || 0);
     };
 
-    // 命中帧距【行动开始】的毫秒数：敌方普攻在攻击帧区开始时命中，我方普攻在挥砍帧
-    // （帧9）命中；仙术由 palBattleMagic 包一层（施法偏移+特效时长，同样以行动开始
-    // 为基准）；道具在序列跑完后（fight.c:4369/4405）
+    // 敌人普攻先播完整个攻击帧区。可见战斗以 impact 实际结算为准，
+    // 此处保留预估值供未到命中点的查询与不使用精灵的调用。
     PalBattleAnim.popupDelay = function () {
         if (BattleManager._phase !== "action") return 0;
         const subject = BattleManager._subject;
         const action = BattleManager._action;
         if (!subject || !action) return 0;
-        // 道具：buildActorItem 序列 4+1+12 帧跑完才执行脚本、再弹数字（fight.c:4369/4405）
+        // 使用道具先停 4 帧，接着 13 帧提亮。
         if (action.isItem && action.isItem()) return 17 * battleMs();
         if (!action.isAttack || !action.isAttack()) return 0;
         if (subject.isEnemy()) {
             const meta = enemyAnimMeta(subject);
             if (!meta) return 0;
-            return Math.min(400, meta.magic * 2 * battleMs() + Math.max(0, 3 - meta.magic) * battleMs() + battleMs());
+            if (action._palMateTarget) return 6 * battleMs();
+            const attack = meta.attack ? (meta.attack + 1) * meta.actWait : 2;
+            return (meta.magic * 2 + Math.max(0, 3 - meta.magic) + 1 + attack) * battleMs();
         }
-        // 命中时刻估算：敌方普攻在攻击帧区开始时命中；
-        // 我方单目标=蓄力4帧+冲刺5帧+逼近2帧+挥砍入身1帧≈12帧；
-        // 全体攻击=蓄力4帧+探身4帧+待击2帧≈10帧（fight.c 2076-2127/2080-2093）
-        // ⚠ 同 runActorAttack：_palTargets 按 numRepeats 重复，去重后再判单/全体
-        const seen = new Set();
-        const multi = Array.isArray(subject._palTargets) &&
-            subject._palTargets.filter(t =>
-                t && t.isAlive && t.isAlive() && !seen.has(t) && seen.add(t)).length > 1;
-        return (multi ? 10 : 12) * battleMs();
+        return 7 * battleMs(); // 4 帧准备、2 帧抬手、1 帧靠近
     };
 
     // 到点弹出：把已到命中时刻的快照全部弹出（同一帧到达的多击一起迸出，

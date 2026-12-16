@@ -77,6 +77,11 @@
         glyphOffsetY: 0,
         glyphOutlineColor: "rgba(0, 0, 0, 0.85)",
         glyphOutlineWidth: 0,    // 原版无描边；看不清再开 3~4
+        // 原版 PAL_DrawText(..., fShadow=TRUE)：在字的右/右下各叠一层黑色投影。
+        // 98 Steam 版也是两层（+1,0 / +1,+1），见 PAL.exe 文本绘制例程。
+        glyphShadow: true,
+        glyphShadowPAL: 1,
+        glyphShadowColor: "#000000",
 
         // 信息框原点相对 drawActorStatus 传入 (x, y) 的偏移（PAL px）
         //   palWindow.js:855 底板画在 (x + 2*s, y + 3*s)
@@ -358,17 +363,27 @@
     //=============================================================================
     const _glyphBmpCache = new Map();
 
-    PalStatusFx.glyphBitmap = function (glyph, sizePx) {
+    PalStatusFx.glyphBitmap = function (glyph, sizePx, shadowPx) {
+        shadowPx = Math.max(0, Math.round(shadowPx || 0));
         const key = glyph.ch + "|" + glyph.color + "|" + sizePx + "|" +
-            cfg.glyphOutlineColor + "|" + cfg.glyphOutlineWidth;
+            cfg.glyphOutlineColor + "|" + cfg.glyphOutlineWidth + "|" +
+            cfg.glyphShadow + "|" + shadowPx + "|" + cfg.glyphShadowColor;
         if (_glyphBmpCache.has(key)) return _glyphBmpCache.get(key);
 
-        const bmp = new Bitmap(sizePx, sizePx);
+        const bmp = new Bitmap(sizePx + shadowPx, sizePx + shadowPx);
         bmp.fontFace = $gameSystem.mainFontFace();
         bmp.fontSize = sizePx;
-        bmp.textColor = glyph.color;
         bmp.outlineColor = cfg.glyphOutlineColor;
         bmp.outlineWidth = cfg.glyphOutlineWidth;
+
+        if (shadowPx > 0) {
+            // 与 98 版一致：先画 (x+1,y+1)、(x+1,y) 两层黑影，再画主字。
+            bmp.textColor = cfg.glyphShadowColor;
+            bmp.drawText(glyph.ch, shadowPx, shadowPx, sizePx, sizePx, "center");
+            bmp.drawText(glyph.ch, shadowPx, 0, sizePx, sizePx, "center");
+        }
+
+        bmp.textColor = glyph.color;
         bmp.drawText(glyph.ch, 0, 0, sizePx, sizePx, "center");
 
         _glyphBmpCache.set(key, bmp);
@@ -421,11 +436,12 @@
         const list = PalStatusFx.glyphsOf(actor);
         if (!list.length) return;
         const size = Math.round(cfg.glyphSizePAL * scale);
+        const shadowPx = cfg.glyphShadow ? Math.max(1, Math.round(cfg.glyphShadowPAL * scale)) : 0;
         for (const g of list) {
             const gx = Math.round(x + (cfg.boxOffsetX + g.pos[0]) * scale) + cfg.glyphOffsetX;
             const gy = Math.round(y + (cfg.boxOffsetY + g.pos[1]) * scale) + cfg.glyphOffsetY;
-            const bmp = PalStatusFx.glyphBitmap(g, size);
-            bitmap.blt(bmp, 0, 0, size, size, gx, gy, size, size);
+            const bmp = PalStatusFx.glyphBitmap(g, size, shadowPx);
+            bitmap.blt(bmp, 0, 0, bmp.width, bmp.height, gx, gy, bmp.width, bmp.height);
         }
     };
 
@@ -464,7 +480,9 @@
                 const py = 58 + Math.min(j, 7) * 18;               // 表只给了 8 行，超出原版就叠着
                 const x = bx + px * scale + cfg.poisonListOffsetX;
                 const y = by + py * scale + cfg.poisonListOffsetY;
-                const w = fs * 2 + 8;                              // 两个 16 宽汉字 + 余量
+                c.fontSize = fs;
+                c.outlineWidth = 0; // 下方单独绘制原版阴影
+                const w = fs * list[j].name.length + 8; // 三尸蛊等长毒名不压缩到两格
                 if (cfg.poisonListShadow) {
                     c.textColor = "#000000";
                     c.drawText(list[j].name, x + scale, y + scale, w, fs, "left"); // 阴影 1 PAL

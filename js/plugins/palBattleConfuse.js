@@ -17,9 +17,8 @@
  *   其它               → 玩家原本选的指令
  * 实际行动时（fight.c 3448）还会再查一次：
  *   已经不混乱了       → 改回普通攻击打敌人（wActionID 置 0，避免被判成自动攻击）
- *   只剩自己一个活人   → 同样改回打敌人
- * 本插件在 BattleManager.startAction 判定（等价于原版的「真正开始行动那一刻」），
- * 因此「中途被解除混乱」与「队友全灭」两个兜底天然成立。
+ *   只剩自己一个活人   → 跳过行动（fight.c 3467–3477）
+ * 通过 Game_Action.prepare 在执行前重验，内讧只打一个其他存活队友。
  *
  * 演出（fight.c 3760-3855，40ms/帧）：
  *   帧8 → 帧0 → 帧8 → 帧0（各 1 帧，原地抖两下）
@@ -78,32 +77,23 @@
     // 1. 决策：行动真正开始时把目标改判为随机队友
     //=========================================================================
 
-    const _startAction = BattleManager.startAction;
-    BattleManager.startAction = function () {
-        const subject = this._subject;
-        const action = subject && subject.currentAction && subject.currentAction();
-        let mate = null;
-        if (subject && subject.isActor && subject.isActor() && action &&
-            !action._palAttackMate) {
-            // 昏睡/定身优先于混乱（fight.c 1303-1311 的 if/else 链）
-            if (PalBattleConfuse.isConfused(subject) &&
-                !PalBattleConfuse.isIncapacitated(subject) &&
-                !(window.PalBattleCore && PalBattleCore.isDying &&
-                    PalBattleCore.isDying(subject))) {
-                // 濒死 → 原版走 kBattleActionPass，这里等价为「不改为打队友」
-                mate = PalBattleConfuse.pickMate(subject);
-            }
-        }
-        _startAction.call(this);
-        if (action && mate) {
-            // 兜底：队友在这一瞬间全灭了（fight.c 3448 的「只剩自己」分支）
-            if (!mate.isAlive() && !PalBattleConfuse.pickMate(subject)) return;
-            const t = mate.isAlive() ? mate : PalBattleConfuse.pickMate(subject);
-            action._palAttackMate = true;
-            action._palMateTarget = t;
-            this._targets = [t];
-            subject._palTargets = [t];
-        }
+    // 在 MZ 生成目标前固定本次内讧的目标，避免先套用群攻或双击。
+    const _prepare = Game_Action.prototype.prepare;
+    Game_Action.prototype.prepare = function () {
+        _prepare.call(this);
+        const a = this.subject();
+        if (!PalBattleConfuse.isConfused(a)) return;
+        const mate = !PalBattleConfuse.isIncapacitated(a) && !PalBattleCore.isDying(a)
+            ? PalBattleConfuse.pickMate(a) : null;
+        this._palPass = !mate;
+        this._palAttackMate = !!mate;
+        this._palMateTarget = mate;
+    };
+
+    const _targets = Game_Action.prototype.makeTargets;
+    Game_Action.prototype.makeTargets = function () {
+        if (this._palAttackMate) return [this._palMateTarget];
+        return _targets.call(this);
     };
 
     // performActionStart 会用 BattleManager._targets 重建 _palTargets，
@@ -121,7 +111,7 @@
     //=========================================================================
 
     const _physicalDamage = PalBattleCore.physicalDamage;
-    PalBattleCore.physicalDamage = function (subject, target) {
+    PalBattleCore.physicalDamage = function (subject, target, action) {
         if (subject && target && subject.isActor && subject.isActor() &&
             target.isActor && target.isActor()) {
             let str = subject.atk;
@@ -134,7 +124,7 @@
             if (dmg > target.hp) dmg = target.hp;      // 不会溢出，但能打死
             return dmg;
         }
-        return _physicalDamage.call(this, subject, target);
+        return _physicalDamage.call(this, subject, target, action);
     };
 
     //=========================================================================
@@ -142,7 +132,7 @@
     //=========================================================================
 
     PalBattleConfuse.buildMateSteps = function (sprite, targetSprite) {
-        const k = Graphics.boxWidth / 320;
+        const k = 3;
         let dx = 0, dy = 0;
         if (targetSprite) {
             dx = targetSprite.x + MATE_OFFSET_PAL[0] * k - sprite._homeX;
@@ -155,11 +145,12 @@
             { frame: AF.IDLE }, { wait: battleMs() },      // 120  帧0
             { wait: 2 * battleMs() },                      // 160  delay 2
             // 240  瞬移到队友身边（原版直接改 pos，不是走过去）
-            { frame: AF.ATK1, moveAbs: [dx, dy], ms: battleMs() },
+            { frame: AF.ATK1, snap: [dx, dy] },
             { wait: 5 * battleMs() },                      // 停 5 帧
-            { frame: AF.ATK2 },                           // 440  挥砍 + 武器音 + 伤害
-            { wait: 4 * battleMs() },                      // 480  泛红/击退表现期
-            { moveAbs: [0, 0], ms: 5 * battleMs() }        // 640  归位
+            { frame: AF.ATK2, run: () => window.PalBattleSe?.weapon(sprite._actor) },
+            { wait: 6 * battleMs() },
+            { frame: AF.IDLE, snap: [0, 0] },
+            { wait: 4 * battleMs() }
         ];
     };
 
@@ -195,38 +186,29 @@
     //    因为攻击者站在队友右侧。项目现有的受击击退是统一方向，这里单独覆盖。
     //=========================================================================
 
-    const MATE_BACK_PAL = [-12, -6];
-
-    PalBattleConfuse.knockback = function (target) {
-        const sprite = window.PalBattleAnim && PalBattleAnim.spriteOf(target);
-        if (!sprite || !sprite.startMove) return;
-        const k = Graphics.boxWidth / 320;
-        const dx = MATE_BACK_PAL[0] * k;
-        const dy = MATE_BACK_PAL[1] * k;
-        sprite.startMove(dx, dy, 3);
-        sprite._palMateBackAt = performance.now();
-    };
-
-    // MZ 的伤害结算是同步的（performDamage 在序列刚起步时就触发），
-    // 而原版是「帧9 挥砍之后」才击退 + 泛红 —— 这里把两者都推迟到挥砍帧。
     const _actorPerformDamage = Game_Actor.prototype.performDamage;
     Game_Actor.prototype.performDamage = function () {
         _actorPerformDamage.call(this);
         const action = BattleManager._action;
-        if (!action || !action._palAttackMate || action._palMateTarget !== this) return;
-        this._palHurtAt = performance.now() + PalBattleConfuse.HIT_MS;
-        setTimeout(() => {
-            if (this.isAlive && this.isAlive()) PalBattleConfuse.knockback(this);
-        }, PalBattleConfuse.HIT_MS);
+        if (!action?._palAttackMate || action._palMateTarget !== this) return;
+        this._palMateHitAt = this._palHurtAt = PalBattleAnim.hitAt();
+        this._palFlashFrom = this._palMateHitAt + battleMs();
+        this._palFlashUntil = this._palFlashFrom + battleMs();
     };
 
-    // 击退后回位（原版靠 PAL_BattleUpdateFighters 复位；这里延后 4 帧归零）
     const _spriteActorUpdate = Sprite_Actor.prototype.update;
     Sprite_Actor.prototype.update = function () {
         _spriteActorUpdate.call(this);
-        if (this._palMateBackAt && performance.now() - this._palMateBackAt > 4 * battleMs()) {
-            this._palMateBackAt = 0;
-            if (!PalBattleAnim.isBusy(this)) this.startMove(0, 0, 10);
+        const a = this._actor;
+        if (!a?._palMateHitAt || performance.now() < a._palMateHitAt) return;
+        if (performance.now() < a._palMateHitAt + 6 * battleMs()) {
+            this.startMove(-36, -18, 0);
+            this.updatePosition();
+        } else {
+            this.startMove(0, 0, 0);
+            this.updatePosition();
+            a._palMateHitAt = 0;
+            this.updateFrame();
         }
     };
 
@@ -246,7 +228,7 @@
     //=========================================================================
 
     const SHAKE_PAL = 1;                                  // RandomLong(-1, 1)
-    const kShake = () => Graphics.boxWidth / 320;
+    const kShake = () => (Graphics.width || Graphics.boxWidth) / 320;
     PalBattleConfuse.shakeEnabled = true;
 
     const randLong = (a, b) => a + Math.floor(Math.random() * (b - a + 1));

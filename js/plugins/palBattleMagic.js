@@ -64,8 +64,10 @@
  *      obj314 风卷残云 mid=72 → operand -2；obj315 风神 mid=73 → operand -3。
  *    负值 = 往左上吹；风咒(mid0) 等其它风系仙术原版【没有】吹飞。
  *    见 PalBattleMagic.BLOW_TABLE。
- *  · 波纹仙术（MAGIC.wWave>0，如鬼降 mid=68）：受法者色调脉冲 + 轻微缩放摆动
- *    （近似原版屏幕波纹的局部扭曲）。
+ *  · 波纹仙术（MAGIC.wWave>0，如鬼降 mid=68）：整屏背景逐扫描线循环横移
+ *    （PAL_ApplyWave；战场自带的 wScreenWave 也叠加），人物/UI 不扭曲。
+ *  · 梦蛇（Trance）：旧形态 6 帧提亮 → 切换新形态 → 旧亮影交叉淡出。
+ *  · 敌人召唤：新敌人亮色淡入 → 停 2 帧 → 亮色淡回正常（0x009E）。
  * 需排在 palBattleAnim / palBattleCore 之后加载。
  */
 
@@ -88,7 +90,7 @@
     PalBattleMagic.isEffectPlaying = () => activeCount > 0;
 
     // PAL 坐标（320 空间）→ 屏幕像素换算
-    const kPal = () => Graphics.boxWidth / 320;
+    const kPal = () => (Graphics.width || Graphics.boxWidth) / 320;
 
     // 特效帧图倍率（v1.1）：与敌人精灵【同倍率】。
     // 实测 img/animations 最大 320x200 = 原版整屏尺寸，说明特效帧图和敌人精灵
@@ -178,13 +180,15 @@
     PalBattleMagic.summonZ = 8800;    // 召唤神立绘（落地特效 fxZ 在其之上，对齐原版先 free 神）
 
     // 是否留场：keep 表命中 && 原版 wScreenWave < 9
-    // （wScreenWave = 场地波纹等级 + 本仙术 wWave；本工程没有"场地波纹"字段，
-    //   故只取仙术自己的 wWave = entry[7]。实测这 11 条 wWave 全为 0 → 恒真）
+    // wScreenWave = 场地自带波纹等级 + 本仙术 wWave；两者都要算。
+    // 例如 32 号战场自带 128，任何留场剑痕都不会留下（与原版一致）。
     PalBattleMagic.keepLastFrame = function (opts, entry) {
         if (!PalBattleMagic.keepEnabled) return false;
         if (!opts || opts.mid === undefined) return false;
         if (!PalBattleMagic.KEEP_TABLE[opts.mid]) return false;
-        return (entry && (entry[7] || 0) || 0) < 9;
+        const fieldWave = PalBattleCore && PalBattleCore.fieldScreenWave
+            ? PalBattleCore.fieldScreenWave() : 0;
+        return (fieldWave + (entry && (entry[7] || 0) || 0)) < 9;
     };
 
     // 当前战斗已留场的特效帧（每场战斗开打时自动重置）
@@ -386,6 +390,14 @@
             PalBattleMagic.startRamp(ts, "def");
         } else if (e[1] === 8) {
             PalBattleMagic.startRamp([subject], "trance");
+            // 原版 Trance：先让【旧形态】iColorShift 0→10 亮 6 帧，再重载新战斗图，
+            // 并用 PAL_BattleFadeScene 把旧形态的亮影淡成新形态（fight.c 4226-4237）。
+            // 6 帧后由 gateAction 调 switchTrance：拍旧形态亮影、换新图/能力，
+            // 再交叉淡出旧影；期间 gateAction 一直压住行动。
+            if (subject && subject.isActor && subject.isActor() && !subject._palTrance) {
+                subject._palTrancePendingAt = performance.now() + 6 * battleMs();
+                subject._palTrancePendingDone = false;
+            }
         }
     };
 
@@ -426,10 +438,11 @@
             const em = PalBattleCore.enemyMeta(subject);
             const magicFrames = em && em.frames ? Math.max(0, em.frames[1] || 0) : 0;
             const actWait = em && em.actWait ? Math.max(1, em.actWait) : 1;
-            return (2 + (magicFrames === 0 ? 1 : 0)) * battleMs() +
-                magicFrames * actWait * battleMs();
+            const release = PalBattleMagic.fireDelay(meta) ? 0 : (1 + (em?.frames?.[2] || 0)) * actWait;
+            return (2 + (magicFrames ? magicFrames * actWait : 1) + release) * battleMs();
         }
-        return 16 * battleMs(); // 4 前移 + 2 停顿 + 10 吟唱（buildActorMagic）
+        if (PalBattleMagic.magicEntry(meta)?.[1] === 9) return 7 * battleMs();
+        return (PalBattleMagic.effectDuration(meta) ? 18 : 17) * battleMs();
     };
 
     // 仙术伤害/恢复的视觉延迟：特效播完才弹出（原版动画播完才结算，fight.c 4261→4322）
@@ -523,7 +536,7 @@
     Sprite_PalEffect.prototype.constructor = Sprite_PalEffect;
 
     // spot  : {sprite} 跟随受法者脚底 | {x,y} 固定屏幕落点
-    // affect: 受"吹飞/波纹"影响的精灵列表（原版是全场效果，fight.c 2683-2694）
+    // affect: 受"吹飞"影响的精灵列表（原版是全场遍历，fight.c 2683-2694；波纹已改由背景滤镜表现）
     // owner : 只有第一份特效驱动 affect，避免多份固定特效把抖动叠加 N 遍
     Sprite_PalEffect.prototype.initialize = function (frames, entry, spot, affect, opts, owner) {
         Sprite.prototype.initialize.call(this);
@@ -541,8 +554,6 @@
         this._ms = frameMsOf(entry);
         this._duration = (this._n + (this._n - this._fire) * this._times + this._shake) * this._ms;
         this._fi = 0;
-        this._ft = 0;
-        this._loop = 0;
         this._elapsed = 0;
         this._pt = performance.now();
         this._done = false;
@@ -576,19 +587,22 @@
         this._pt = t;
         if (dt > 250) dt = 250; // 切后台防跳帧
         if (dt < 0) dt = 0;
-        this._ft += dt;
         this._elapsed += dt;
-        while (this._ft >= this._ms) {
-            this._ft -= this._ms;
-            this._fi++;
-            if (this._fi >= this._n) {
-                this._loop++;
-                if (this._loop < this._times) {
-                    this._fi = this._fire; // 火焰段循环（fight.c 2696-2720）
-                } else {
-                    this._fi = this._n - 1; // shake/结尾段定格末帧
-                }
-            }
+        // fight.c 2696–2719 / 2911–2943。重复段按 fireDelay 取模，
+        // 最后 wShake 帧使用指定定格帧，按帧号奇偶整屏上下偏移 3 个 PAL 像素。
+        const i = Math.floor(this._elapsed / this._ms);
+        const normal = this._n + (this._n - this._fire) * this._times;
+        // fight.c 2932。延迟释放时施法动作跟随特效帧，不能用敌人的 actWait。
+        const caster = this._owner && this._opts.enemyCaster;
+        if (caster && this._fire > 0 && i >= this._fire && normal > this._fire) {
+            const [idle, magic, attack] = PalBattleCore.enemyMeta(caster._enemy).frames;
+            if (attack) PalBattleAnim.setEnemyFrame(caster, idle + magic + Math.min(i - this._fire, attack - 1, normal - this._fire - 1));
+        }
+        if (i >= normal && this._shake) {
+            this._fi = (normal - 1) % this._n;
+            if (this._owner) PalBattleScreenFx.shake(this, i);
+        } else {
+            this._fi = i < this._n ? i : this._fire + (i-this._fire) % (this._n-this._fire);
         }
         this.bitmap = this._frames[this._fi];
         this._syncPos();
@@ -596,27 +610,19 @@
             if (this._elapsed >= this._duration) this.finish();
             return;
         }
-        // 吹飞 / 波纹是全场效果，由 owner 统一施加（fight.c 2683-2694 遍历所有敌人）
-        for (const ts of this._affect) {
-            if (!ts) continue;
-            // 吹飞（fight.c 2681-2694）：
-            //   blow = iBlow>0 ? RandomLong(0, iBlow) : RandomLong(iBlow, 0)
-            //   x += blow;  y += blow / 2   —— PAL 单位，负值往左上，逐帧累积
-            if (this._opts.blow) {
-                const ib = this._opts.blow;
+        // fight.c 2681、2897。每个特效帧只掷一次风力，所有受影响的精灵共用。
+        // 渲染帧率比仙术帧率高时不能重复累加，跳帧则补算漏掉的帧。
+        const ib = this._opts.blow;
+        if (ib) {
+            const last = Math.min(i, normal + this._shake - 1);
+            for (let j = (this._lastBlowFrame ?? -1) + 1; j <= last; j++) {
                 const v = ib > 0 ? randomLong(0, ib) : randomLong(ib, 0);
-                ts._palBlowX = (ts._palBlowX || 0) + v * kPal();
-                ts._palBlowY = (ts._palBlowY || 0) + Math.trunc(v / 2) * kPal();
-            }
-            // 波纹扭曲（wWave>0，如鬼降）：色调脉冲 + 轻微缩放摆动
-            if (this._opts.wave) {
-                const p = Math.min(1, this._elapsed / this._duration);
-                const v = Math.round(Math.sin(p * Math.PI) * 160);
-                ts.setColorTone([v, v, v, 0]);
-                if (ts._palFxBaseScale === undefined) ts._palFxBaseScale = ts.scale.x;
-                const s = 1 + Math.sin(this._elapsed / 60) * 0.04;
-                ts.scale.x = ts._palFxBaseScale * s;
-                ts.scale.y = ts._palFxBaseScale * s;
+                for (const ts of this._affect) {
+                    if (!ts) continue;
+                    ts._palBlowX = (ts._palBlowX || 0) + v * kPal();
+                    ts._palBlowY = (ts._palBlowY || 0) + Math.trunc(v / 2) * kPal();
+                }
+                this._lastBlowFrame = j;
             }
         }
         if (this._elapsed >= this._duration) this.finish();
@@ -626,21 +632,12 @@
         if (this._done) return;
         this._done = true;
         if (this._owner) {
+            this._opts.enemyCaster = null;
+            PalBattleScreenFx.stopShake(this);
             for (const ts of this._affect) {
                 if (!ts) continue;
                 ts._palBlowX = 0;
                 ts._palBlowY = 0;
-                if (this._opts.wave) {
-                    // 提亮已接管色调时不动它（仙术提亮与特效同时结束，此情形罕见）
-                    const b = ts._enemy || ts._actor;
-                    if (!(b && b._palFlashUntil && performance.now() < b._palFlashUntil)) {
-                        ts.setColorTone([0, 0, 0, 0]);
-                    }
-                    if (ts._palFxBaseScale !== undefined) {
-                        ts.scale.x = ts._palFxBaseScale;
-                        ts.scale.y = ts._palFxBaseScale;
-                    }
-                }
             }
         }
         // ⚠ activeCount 必须在"留场"分支之前减：留场帧只是不销毁精灵，
@@ -654,9 +651,25 @@
         if (this.parent && this.parent.removeChild) this.parent.removeChild(this);
     };
 
+    // 原版留场帧 = 循环最后一次迭代（i = l-1）时正在绘制的 *b。
+    // finish 时 elapsed 已跨过 duration，_fi 会绕回循环起点（例如万剑诀
+    // fireDelay=16 → 第 17 帧，甚至空帧），导致地上只留下半截痕迹。
+    // 这里按 fight.c 的循环公式独立求末帧，避免被 finish 时的 _fi 误导。
+    Sprite_PalEffect.prototype.keepFrameIndex = function () {
+        const total = this._n + (this._n - this._fire) * this._times + this._shake;
+        let k;
+        if (this._shake > 0) {
+            k = (total - this._shake - 1) % this._n;
+        } else {
+            const i = total - 1;
+            k = i < this._n ? i : this._fire + (i - this._fire) % (this._n - this._fire);
+        }
+        return Math.max(0, Math.min(this._n - 1, k));
+    };
+
     // 末帧留场（原版 wKeepEffect == 0xFFFF → 烧进 lpBackground，fight.c 2757-2762）
     Sprite_PalEffect.prototype.keepOnField = function () {
-        // 停在玩家刚看到的那一帧（跟随受法者时位置也一起定格，与原版一致）
+        this._fi = this.keepFrameIndex();
         this.bitmap = this._frames[this._fi] || this._frames[this._n - 1];
         // ⚠ PIXI 的排序键是 zIndex（pixi.js:7738 的 setter 同时把 parent.sortDirty=true），
         //   不是 z；写 z 只是给自己看的，渲染顺序完全不变 —— 留场帧就会盖在角色身上。
@@ -808,12 +821,16 @@
         const opts = {
             // 吹飞用【召唤仙术自己】的 iBlow（风神 -3），不是落地仙术的
             blow: PalBattleMagic.blowAmount(meta),
-            wave: (land[7] || 0) > 0,
             // ⚠ 留场判定按【落地仙术】的 wKeepEffect：原版 fight.c 3186
             //   PAL_BattleShowPlayerOffMagicAnim(-1, wEffectMagicID, -1, TRUE)
             //   传给播放循环的是落地仙术号，不是召唤仙术号
             mid: (entry[0] | 0) - 1
         };
+        // 落地仙术的 wWave 作用于整场背景（fight.c 2666 起），不是受法者。
+        if (window.PalBattleScreenFx && typeof PalBattleScreenFx.startMagicWave === "function") {
+            PalBattleScreenFx.startMagicWave(land[7] || 0,
+                PalBattleMagic.effectDuration({ mid: (entry[0] | 0) - 1 }));
+        }
         const affect = [];
         for (const t of targets) {
             const s = PalBattleAnim.spriteOf(t);
@@ -978,13 +995,21 @@
         if (!spots.length) return;
         const frames = [];
         for (let i = 1; i <= n; i++) frames.push(ImageManager.loadAnimation(fx + "-" + i));
+        const enemyCaster = subject.isEnemy?.() ? casterSprite : null;
+        const se = window.PalBattleSe;
+        if (se && (!enemyCaster || se.enemy(subject, "mag") >= 0)) se.play(se.skill(action.item()));
         const opts = {
+            enemyCaster,
             mid: meta.mid,                        // 留场判定要查 KEEP_TABLE
             blow: PalBattleMagic.blowAmount(meta), // 原版 0x006B（只有风卷残云/风神有）
-            wave: (entry[7] || 0) > 0             // 波纹（鬼降等）
         };
+        // wWave：原版把整张背景的交错扫描线做正弦位移，持续整个 OffMagicAnim
+        // （fight.c 2666-2667、2835-2836）。只作用背景层，不扭曲人物/UI。
+        if (window.PalBattleScreenFx && typeof PalBattleScreenFx.startMagicWave === "function") {
+            PalBattleScreenFx.startMagicWave(entry[7] || 0, PalBattleMagic.effectDuration(meta));
+        }
         const fxOpts = i => Object.assign({}, opts, { seq: i });
-        // 吹飞/波纹影响到的精灵（原版是全场遍历，不只看落点）
+        // 吹飞影响到的精灵（原版是全场遍历，不只看落点）
         const affect = [];
         for (const t of targets) {
             const s = PalBattleAnim.spriteOf(t);
@@ -1006,7 +1031,29 @@
         const meta = PalBattleCore.parseMeta(action.item());
         if (!meta || meta.mid === undefined) return false;
         const useDb = PalBattleMagic.dbAnimationId(action) > 0;
-        if (!useDb && PalBattleMagic.effectDuration(meta) <= 0) return false; // 无特效仙术不拦
+        const typeEntry = PalBattleMagic.magicEntry(meta);
+        const isAttackMagic = !!(typeEntry && typeEntry[1] >= 0 && typeEntry[1] <= 3);
+        if (!useDb && PalBattleMagic.effectDuration(meta) <= 0) {
+            // 梦蛇 wEffect=65535，FIRE 无图 → DefMagicAnim 原版直接 return；视觉全在
+            // 成功脚本后的 6 帧提亮 + PAL_BattleFadeScene 换图。这里必须自己起门控，
+            // 否则行动会在 castOffset 到点后立即结算，表现为"直接跳成蛇形"。
+            const entry = PalBattleMagic.magicEntry(meta);
+            const subj = bm._subject;
+            if (entry && entry[1] === 8 && subj && subj.isActor && subj.isActor()) {
+                if (!action._palTranceSeqStarted && !subj._palTrance) {
+                    const elapsed = performance.now() - (bm._palActionStartAt || performance.now());
+                    const cast = PalBattleMagic.castOffset(subj, meta);
+                    if (elapsed < cast) return true; // 先播完吟唱/施法前摇
+                    action._palTranceSeqStarted = true;
+                    action._palPostStarted = true;
+                    PalBattleMagic.startPost(subj, meta);
+                }
+                // 关键：换图后 subj._palTrance 已为 true，必须继续看 seqStarted 门控，
+                // 否则下一帧就会把行动放行，旧影还在淡出时战斗已经推进。
+                if (action._palTranceSeqStarted && tranceGate(subj)) return true;
+            }
+            return false; // 其它无特效仙术不拦
+        }
         const elapsed = performance.now() - (bm._palActionStartAt || performance.now());
         const cast = PalBattleMagic.castOffset(bm._subject, meta);
         if (elapsed < cast) return true;
@@ -1022,13 +1069,24 @@
             action._palPostStarted = true;
             PalBattleMagic.startPost(bm._subject, meta);
         }
+        // 变身：6 帧提亮结束后，先做旧形态亮影→新形态的交叉淡变，再把行动放行。
+        // （原版 fight.c 4231 的 6 帧亮 + 4234 PAL_BattleFadeScene 都在行动内同步完成）
+        const subj = bm._subject;
+        if (tranceGate(subj)) return true;
+        // 攻击型仙术：原版顺序是【特效 → 结算伤害 → PAL_BattleShowPostMagicAnim】。
+        // 结算放行后，敌人 performDamage 会挂上 4 帧的原地颤抖/闪白窗，并由
+        // isPalSequenceBusy 压住行动结束；不能再在结算前空等 postFrames。
+        if (isAttackMagic) return false;
         return elapsed < cast + PalBattleMagic.effectDuration(meta) +
             PalBattleMagic.postFrames(bm._subject, meta) * battleMs();
     };
 
     const _updateAction = BattleManager.updateAction;
     BattleManager.updateAction = function () {
+        const motion = this._action?._palEnemyMotion || this._action?._palItemMotion;
+        if (motion && this._targets.length && !motion.ready) return;
         if (PalBattleMagic.gateAction(this)) return;
+        if (motion && this._targets.length && motion.hitAt == null) motion.hitAt = performance.now();
         _updateAction.call(this);
     };
 
@@ -1036,9 +1094,13 @@
     BattleManager.startAction = function () {
         this._palActionStartAt = performance.now();
         // 每次行动重置：释放点标记 / 后置表现标记（双动、连续行动都会复用流程）
-        if (this._action) {
-            this._action._palSpellFired = false;
-            this._action._palPostStarted = false;
+        const action = this._subject?.currentAction();
+        if (action) {
+            action._palSpellFired = false;
+            action._palPostStarted = false;
+            action._palTranceSeqStarted = false;
+            action._palEnemyMotion = action._palItemMotion = null;
+            action._palHideApplied = false;
         }
         _startAction.call(this);
     };
@@ -1082,17 +1144,29 @@
     Game_Enemy.prototype.performDamage = function () {
         _enemyPerformDamage.call(this);
         const action = BattleManager._action;
-        if (action && action.isSkill && action.isSkill()) {
-            const t = PalBattleAnim.hitAt();
+        if (action && action.isSkill && action.isSkill() && (!action.isAttack() || action._palMateTarget)) {
+            const meta = PalBattleCore.parseMeta(action.item());
+            const entry = meta && PalBattleMagic.magicEntry(meta);
+            const subject = action.subject && action.subject();
+            const attackMagic = !!(entry && entry[1] >= 0 && entry[1] <= 3 &&
+                subject && subject.isActor && subject.isActor());
+            // 我方攻击仙术：结算时特效刚结束，PostMagicAnim 从【现在】开始。
+            // 旧版仍按行动开始+特效估时，此时往往已是过去时间，导致敌人的
+            // 受击颤抖/闪白根本不显示（或只剩一帧闪现，看起来卡顿）。
+            const t = attackMagic ? performance.now() : PalBattleAnim.hitAt();
             // fight.c 3233：颤抖 3 帧里只有【中间那一帧】提亮（i==1 → iColorShift=6），
             // 首尾两帧是 0。旧版连亮 5 帧，比原版慢了 4 帧。
             this._palFlashFrom = t + battleMs();
             this._palFlashUntil = t + 2 * battleMs();
             this._palTrembleAt = t;             // 法术受击：原地颤抖
+            if (attackMagic) {
+                // fight.c 4323–4324，普通攻击仙术震动收尾后再停五帧。
+                this._palPostMagicUntil = t + (PalBattleMagic.POST.attack + (action._palCoop ? 0 : 5)) * battleMs();
+            }
         }
     };
 
-    // 敌方颤抖（fight.c 3208-3238：左 8 → 右 4 → 左 2，三帧）
+    // 逐帧在上一次坐标上左 8 → 右 4 → 左 2，第三帧后复位（fight.c 3208-3238）。
     const _Sprite_Enemy_update = Sprite_Enemy.prototype.update;
     Sprite_Enemy.prototype.update = function () {
         _Sprite_Enemy_update.call(this);
@@ -1100,7 +1174,7 @@
         if (b && b._palTrembleAt) {
             const e = performance.now() - b._palTrembleAt;
             if (e >= 0 && e < 3 * battleMs()) {
-                const seq = [-8, 4, -2];
+                const seq = [-8, -4, -6];
                 this.x += seq[Math.min(2, Math.floor(e / battleMs()))] * kPal();
             }
         }
@@ -1152,19 +1226,356 @@
         sprite.opacity = Math.round(255 * Math.max(0, (t - f.at) / f.ms));
     }
 
+    //=============================================================================
+    // Trance（梦蛇）换图：旧形态拍亮影 → 换新图 → 旧影淡出（交叉淡变）
+    //
+    // 原版 fight.c 4226-4237：旧形态 iColorShift 0,2,4,6,8,10 六帧后，PAL_LoadBattleSprites
+    // 载入新图、iColorShift=0，再用 PAL_BattleFadeScene 把旧画面淡到新画面。这里重开
+    // 图前先复制旧形态一帧（带最大提亮），换成新图后让旧影 1152ms 线性淡出。
+    // 换图比行动结算早；行动 apply 再次执行梦蛇脚本时 _palTrance 已存在，只重设图。
+    //=============================================================================
+    function makeTranceSnapshot(sprite) {
+        const main = sprite && sprite._mainSprite;
+        if (!main || !main.bitmap) return null;
+        const snap = new Sprite();
+        snap.bitmap = main.bitmap;
+        // MZ Sprite 的帧在 _frame（不是 frame）。PAL 角色每帧是独立整图，通常
+        // _frame 就是整张 bitmap；这里两者都兼容。
+        const f = main._frame || main.frame;
+        if (f) {
+            snap.setFrame(f.x, f.y, f.width, f.height);
+        } else {
+            snap.setFrame(0, 0, main.bitmap.width, main.bitmap.height);
+        }
+        snap.anchor.x = main.anchor.x;
+        snap.anchor.y = main.anchor.y;
+        snap.x = main.x;
+        snap.y = main.y;
+        snap.scale.x = main.scale.x;
+        snap.scale.y = main.scale.y;
+        snap.rotation = main.rotation;
+        snap.opacity = 255;
+        snap.setColorTone(PalBattleMagic.rampTone(10));
+        return snap;
+    }
+
+    // 变身门控：6 帧提亮 → 换图 → 旧亮影淡出期间都不允许行动结算。
+    function tranceGate(subject) {
+        if (!subject) return false;
+        if (subject._palTrancePendingAt && !subject._palTrancePendingDone) {
+            if (performance.now() >= subject._palTrancePendingAt) {
+                PalBattleMagic.switchTrance(subject);
+            }
+            if (!subject._palTrancePendingDone) return true;
+        }
+        if (subject._palTranceFade &&
+            performance.now() < subject._palTranceFade.at + subject._palTranceFade.ms) {
+            return true;
+        }
+        return false;
+    }
+
+    PalBattleMagic.switchTrance = function (actor) {
+        if (!actor) return;
+        // 防重入；只要进入就标记完成，避免 gateAction 永远压住行动。
+        actor._palTrancePendingAt = 0;
+        actor._palTrancePendingDone = true;
+        if (actor._palTrance) return; // 重复施放：形态不变，不需要再淡一次
+
+        const sprite = PalBattleAnim && PalBattleAnim.spriteOf
+            ? PalBattleAnim.spriteOf(actor) : null;
+        const snap = sprite ? makeTranceSnapshot(sprite) : null;
+        // 停掉旧形态的提亮渐变：最大亮度的旧影已固定在 snap 上，避免新图再被染亮。
+        actor._palRamp = null;
+        if (sprite) sprite.setColorTone([0, 0, 0, 0]);
+
+        if (window.PalSkillFx && typeof PalSkillFx.applyTrance === "function") {
+            PalSkillFx.applyTrance(actor);
+        } else if (actor.setBattlerImage) {
+            actor.setBattlerImage("6-1");
+        }
+
+        if (snap && sprite) {
+            sprite.addChild(snap);
+            actor._palTranceFade = {
+                at: performance.now(),
+                ms: PalBattleMagic.SUMMON_FADE_MS,
+                snap: snap,
+                sprite: sprite
+            };
+        }
+    };
+
+    function applyTranceFade(sprite) {
+        const a = sprite && sprite._actor;
+        const f = a && a._palTranceFade;
+        if (!f) return;
+        const t = performance.now();
+        if (t >= f.at + f.ms) {
+            if (f.snap && f.snap.parent) f.snap.parent.removeChild(f.snap);
+            a._palTranceFade = null;
+            return;
+        }
+        if (f.snap) {
+            f.snap.opacity = Math.round(255 * Math.max(0, 1 - (t - f.at) / f.ms));
+        }
+    }
+
+    PalBattleMagic.applyTranceFade = applyTranceFade;
+
+    //=============================================================================
+    // 敌方召唤现身（script.c 0x009E / PAL_LoadBattleSprites + 两次 PAL_BattleFadeScene）
+    //
+    // 原版新召唤的敌人 iColorShift=8，整场旧场景→新场景淡入（1152ms），停 2 帧后
+    // 把 iColorShift 归零，再整场淡出（1152ms）。视觉上只需让新敌人"亮着淡入"再
+    // "亮度淡回正常"；背景/旧敌人两轮都不变。这里用逐精灵 opacity + 色差实现，
+    // 并保留原版 1152/80/1152ms 的节奏。
+    //=============================================================================
+    PalBattleMagic.startEnemySummonAppear = function (enemies) {
+        const list = (Array.isArray(enemies) ? enemies : [enemies]).filter(Boolean);
+        if (!list.length) return;
+        const at = performance.now();
+        const bright = 8;
+        for (const e of list) {
+            e._palSummonAppear = {
+                at: at,
+                inMs: PalBattleMagic.SUMMON_FADE_MS,
+                holdMs: 2 * battleMs(),
+                outMs: PalBattleMagic.SUMMON_FADE_MS,
+                bright: bright,
+                lastOpacity: -1,
+                lastTone: null
+            };
+            const sp = PalBattleAnim.spriteOf ? PalBattleAnim.spriteOf(e) : null;
+            if (sp) {
+                sp.opacity = 0;
+                sp.setColorTone(PalBattleMagic.rampTone(bright));
+            }
+        }
+    };
+
+    PalBattleMagic.isEnemySummonAppearing = function () {
+        const troop = window.$gameTroop;
+        if (!troop || typeof troop.members !== "function") return false;
+        return troop.members().some(e => !!(e && e._palSummonAppear));
+    };
+
+    function applySummonAppear(sprite) {
+        const b = sprite && sprite._enemy;
+        const s = b && b._palSummonAppear;
+        if (!s) return;
+        const t = performance.now();
+        const dt = t - s.at;
+        if (dt >= s.inMs + s.holdMs + s.outMs) {
+            if (sprite.opacity !== 255) sprite.opacity = 255;
+            sprite.setColorTone([0, 0, 0, 0]);
+            b._palSummonAppear = null;
+            return;
+        }
+        let opacity = 255;
+        let level = s.bright;
+        if (dt < 0) {
+            opacity = 0;
+        } else if (dt < s.inMs) {
+            opacity = Math.round(255 * dt / s.inMs);
+        } else if (dt >= s.inMs + s.holdMs) {
+            const p = (dt - s.inMs - s.holdMs) / s.outMs;
+            level = s.bright * Math.max(0, 1 - p);
+        }
+        if (opacity !== s.lastOpacity) {
+            s.lastOpacity = opacity;
+            sprite.opacity = opacity;
+        }
+        const tone = PalBattleMagic.rampTone(level);
+        const key = tone[0] + "," + tone[1] + "," + tone[2] + "," + tone[3];
+        if (key !== s.lastTone) {
+            s.lastTone = key;
+            sprite.setColorTone(tone);
+        }
+    }
+
+    //=============================================================================
+    // 整屏背景波纹（PAL_ApplyWave）
+    //
+    // 原版 fight.c 2666：播放仙术时 wScreenWave += wWave，期间 battle.c 的
+    // PAL_BattleDrawBackground 每帧调用 PAL_ApplyWave，只把【背景缓冲】每行
+    // 水平循环平移；人物、UI 不受影响。battle.c 1563 还会先叠加场地自带波纹。
+    // 这里把同一条 wave[32] 曲线做成只作用于 battleback1 的 WebGL 滤镜：
+    //   a=0,b=68; 16 行累加 b-=8;a+=b; wave[i]=a*level/256; wave[i+16]=320-wave[i]
+    // 每帧 index=(index+1)%32（PAL_ApplyWave 同样滚动）。level=0 时完全摘掉滤镜。
+    //=============================================================================
+    const PalBattleScreenFx = (window.PalBattleScreenFx = {
+        back: null,
+        filter: null,
+        attached: false,
+        failed: false,
+        baseLevel: 0,
+        magic: [],
+        index: 0,
+        shake(owner, frame) {
+            const scene = SceneManager._scene;
+            if (!(scene instanceof Scene_Battle)) return;
+            if (this.shaking?.scene !== scene) this.stopShake();
+            const dy = frame ? (frame % 2 ? -3 : 3) * kPal() : 0;
+            scene.y += dy - (this.shaking?.dy || 0);
+            this.shaking = {scene, dy, owner};
+        },
+        stopShake(owner) {
+            if (this.shaking && (!owner || this.shaking.owner === owner)) {
+                this.shaking.scene.y -= this.shaking.dy;
+                this.shaking = null;
+            }
+        },
+        reset() {
+            this.stopShake();
+            this.back = null;
+            this.filter = null;
+            this.attached = false;
+            this.failed = false;
+            this.baseLevel = 0;
+            this.magic = [];
+            this.index = 0;
+        },
+        attach(spriteset) {
+            this.reset();
+            this.back = spriteset && spriteset._back1Sprite || null;
+            if (!this.back) return;
+            this.baseLevel = PalBattleCore && PalBattleCore.fieldScreenWave
+                ? PalBattleCore.fieldScreenWave() : 0;
+            // 高光波纹通常只在一场战斗的少数行动中出现，滤镜延迟到第一次需要时再建。
+        },
+        startMagicWave(level, durationMs) {
+            if (!(level > 0) || !(durationMs > 0)) return;
+            this.magic.push({
+                level: level,
+                until: performance.now() + durationMs
+            });
+        },
+        makeFilter() {
+            if (this.filter || this.failed || !window.PIXI || typeof PIXI.Filter !== "function") return this.filter;
+            const frag = [
+                "precision highp float;",
+                "varying vec2 vTextureCoord;",
+                "uniform sampler2D uSampler;",
+                "uniform float uLevel;",
+                "uniform float uIndex;",
+                "void main(void) {",
+                // 原版 320×200 屏幕：200 条扫描线。滤镜输入已是可见屏幕，
+                // 所以这里直接用 0..1 的 vTextureCoord 映射到 200 行 / 320 像素。
+                "  float s = mod(floor(vTextureCoord.y * 200.0) + uIndex, 32.0);",
+                "  float target = s < 16.0 ? s : s - 16.0;",
+                "  float b = 68.0;",
+                "  float a = 0.0;",
+                "  float w = 0.0;",
+                "  for (int i = 0; i < 16; i++) {",
+                "    b -= 8.0;",
+                "    a += b;",
+                "    if (float(i) == target) w = a;",
+                "  }",
+                "  float scaled = w * uLevel / 256.0;",
+                "  float offsetPal = s < 16.0 ? scaled : (uLevel > 0.0 ? 320.0 - scaled : 0.0);",
+                "  float shift = floor(offsetPal) / 320.0;",
+                "  vec2 uv = vec2(fract(vTextureCoord.x + shift), vTextureCoord.y);",
+                "  gl_FragColor = texture2D(uSampler, uv);",
+                "}"
+            ].join("\n");
+            try {
+                this.filter = new PIXI.Filter(undefined, frag, {
+                    uLevel: 0,
+                    uIndex: 0
+                });
+            } catch (e) {
+                console.warn("[PalBattleMagic] 背景波纹滤镜不可用：", e);
+                this.failed = true;
+                this.filter = null;
+            }
+            return this.filter;
+        },
+        update() {
+            if (!this.back) return;
+            const now = performance.now();
+            if (this.magic.length) {
+                this.magic = this.magic.filter(w => w.until > now);
+            }
+            let magicLevel = 0;
+            for (const w of this.magic) magicLevel += w.level;
+            const level = Math.min(255, (this.baseLevel || 0) + magicLevel);
+            if (level <= 0) {
+                if (this.attached) {
+                    this.back.filters = [];
+                    this.attached = false;
+                }
+                return;
+            }
+            const filter = this.makeFilter();
+            if (!filter) return;
+            if (!this.attached) {
+                this.back.filters = [filter];
+                this.attached = true;
+            }
+            filter.uniforms.uLevel = level;
+            filter.uniforms.uIndex = this.index;
+            // PAL_ApplyWave 在最后才 index=(index+1)%32；与它同相位。
+            this.index = (this.index + 1) % 32;
+        }
+    });
+
     const _rampActorUpdate = Sprite_Actor.prototype.update;
     Sprite_Actor.prototype.update = function () {
         _rampActorUpdate.call(this);
         applyRamp(this);
         applyFadeIn(this);
+        applyTranceFade(this);
+        // battle.c 201–210，隐身期间仅有 iColorShift 的玩家仍绘制。
+        const alpha = $gameTroop?._palHideOpacity;
+        const hiding = $gameTroop?._palHiding > 0;
+        if (alpha != null || hiding) {
+            const shifted = this._palFlashing || this._actor?._palRamp?.last > 0;
+            this.opacity = alpha ?? (shifted ? 255 : 0);
+            this._palHideOverride = true;
+        } else if (this._palHideOverride) {
+            this._palHideOverride = false;
+            if (!this._actor?._palFadeIn) this.opacity = 255;
+        }
     };
 
     const _rampEnemyUpdate = Sprite_Enemy.prototype.update;
     Sprite_Enemy.prototype.update = function () {
         _rampEnemyUpdate.call(this);
         applyRamp(this);
+        applySummonAppear(this);
+    };
+
+    // 把波纹挂到战斗背景层（battleback1），并随战斗场景创建/销毁复位。
+    const _createBattleField = Spriteset_Battle.prototype.createBattleField;
+    Spriteset_Battle.prototype.createBattleField = function () {
+        const ret = _createBattleField.call(this);
+        PalBattleScreenFx.attach(this);
+        return ret;
+    };
+
+    const _spritesetUpdate = Spriteset_Battle.prototype.update;
+    Spriteset_Battle.prototype.update = function () {
+        _spritesetUpdate.call(this);
+        PalBattleScreenFx.update();
+    };
+
+    const _sceneTerminateWave = Scene_Battle.prototype.terminate;
+    Scene_Battle.prototype.terminate = function () {
+        PalBattleScreenFx.reset();
+        _sceneTerminateWave.call(this);
+    };
+
+    // 原版 0x009E 在召唤现身的两段 PAL_BattleFadeScene 期间是同步阻塞的。
+    // 这里暂停战斗逻辑推进（精灵仍由 Scene_Battle 的 updateChildren 推进，
+    // 所以淡入/淡出继续），两段完后再恢复，避免召唤物还没现身敌人就接着出手。
+    const _battleManagerUpdate = BattleManager.update;
+    BattleManager.update = function (timeActive) {
+        if (PalBattleMagic.isEnemySummonAppearing()) return;
+        return _battleManagerUpdate.call(this, timeActive);
     };
 
     PalBattleMagic.Sprite_PalEffect = Sprite_PalEffect;
     PalBattleMagic.applyRamp = applyRamp;
+    PalBattleMagic.screenFx = PalBattleScreenFx;
 })();

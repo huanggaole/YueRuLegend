@@ -481,9 +481,13 @@
         }
     };
 
-    Window_PalShopSellList.prototype.isEnabled = function (item) {
-        return item && item.price > 0; // Sellable if price > 0
+    Scene_Shop.canSellPalItem = function (item) {
+        // 原版可售性看 object.wFlags 的 kItemFlagSellable 位，不是价格。
+        // 蜡烛/符纸/檀香/迷魂香/食妖虫/碧血蚕有原版买价但不能卖，
+        // 生成器给它们打了 <palNoSell>，这里不能只按 price>0 放行。
+        return !!item && item.price > 0 && !/<palNoSell>/i.test(item.note || "");
     };
+    Window_PalShopSellList.prototype.isEnabled = Scene_Shop.canSellPalItem;
 
     Window_PalShopSellList.prototype.drawItem = function (index) {
         if (this._hideOthersIndex >= 0 && this._hideOthersIndex !== index) {
@@ -716,7 +720,7 @@
 
     Scene_Shop.prototype.onSellOk = function () {
         const item = this._palShopSellList.item();
-        if (item && item.price > 0) {
+        if (Scene_Shop.canSellPalItem(item)) {
             SoundManager.playOk();
             this._palShopSellList.deactivate();
             this._palShopSellList.setHideOthers(this._palShopSellList.index()); // Hide other items
@@ -730,7 +734,7 @@
 
     Scene_Shop.prototype.onSellConfirmOk = function () {
         const item = this._palShopSellList.item();
-        if (item && item.price > 0 && $gameParty.numItems(item) > 0) {
+        if (Scene_Shop.canSellPalItem(item) && $gameParty.numItems(item) > 0) {
             SoundManager.playShop();
             $gameParty.loseItem(item, 1);
             $gameParty.gainGold(Math.floor(item.price / 2));

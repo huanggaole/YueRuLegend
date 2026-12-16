@@ -11,13 +11,15 @@ var $plugins =
 {"name":"palItemList","status":true,"description":"Chinese Paladin Item List UI","parameters":{}},
 {"name":"palMagic","status":true,"description":"Chinese Paladin Magic List UI","parameters":{}},
 {"name":"palBattle","status":true,"description":"[v1.0] Chinese Paladin 98 Battle System & UI","parameters":{}},
-{"name":"palBattleCore","status":true,"description":"[v1.0] 仙剑98柔情版战斗核心机制（五行/伤害公式/逃跑/中毒/AI）","parameters":{"defaultBattleback":"Fbp_10-1","poisonRate":"16"}},
+{"name":"palBattleCore","status":true,"description":"[v1.0] 仙剑98柔情版战斗核心机制（五行/伤害公式/逃跑/中毒/AI）","parameters":{"defaultBattleback":"Fbp_10-1","poisonRate":"16","classicRole6":"true"}},
 {"name":"palPoison","status":true,"description":"[v1.0] 仙剑98柔情版中毒系统（阶梯扣血/暴毙/蛊相克即死/养蛊产出/毒与物品绑定）","parameters":{}},
 {"name":"palStatusEffect","status":true,"description":"[v1.0] 仙剑98柔情版 中毒/异常状态的界面表现（战斗头像按毒染色 + 眠/定/乱/封状态字 + 状态界面毒名单）","parameters":{}},
 {"name":"palBattleSkillFx","status":true,"description":"[v1.0] 仙剑98柔情版仙术脚本效果（下毒/即死/昏睡/疯魔/复活/解毒/增益）","parameters":{}},
 {"name":"palBattleEnemyScript","status":true,"description":"[v1.0] 仙剑98柔情版敌方战斗脚本系统（三钩子VM：换招/召唤/变身/分裂/掉落）+战后恢复+开场1血","parameters":{}},
 {"name":"palSpecialArts","status":true,"description":"[v1.0] 仙剑98柔情版特殊道具/仙术（灵葫咒/紫金葫芦/隐蛊/金蝉脱壳/傀儡虫）+鞭类全体普攻递减","parameters":{}},
-{"name":"palBattleAnim","status":true,"description":"[v1.0] 仙剑98柔情版战斗动画（敌我帧序列复刻）","parameters":{}},
+{"name":"palItemEffects","status":true,"description":"[v1.0] 仙剑98柔情版道具脚本补完（金蚕王/九阴散/炼蛊皿/净衣符/金刚符/大蒜/复活取整）","parameters":{}},
+{"name":"palBattleSteal","status":true,"description":"[v1.0] 仙剑98柔情版飞龙探云手（偷窃）：成功率判定/偷物品与金钱/三切片提示框展示结果","parameters":{}},
+{"name":"palBattleAnim","status":true,"description":"[v1.0] 仙剑98柔情版战斗动画（敌我帧序列复刻）","parameters":{"mateHitImages":"[\"enemy-mate-hit-1\",\"enemy-mate-hit-2\",\"enemy-mate-hit-3\"]"}},
 {"name":"palBattleTarget","status":true,"description":"[v1.0] 仙剑98柔情版目标选择（隐藏敌人列表/闪白指示/冻结指令光标）","parameters":{}},
 {"name":"palBattleDamage","status":true,"description":"[v1.0] 仙剑98柔情版伤害数字（白色伤害/绿色回血/蓝色回MP图片拼合）","parameters":{}},
 {"name":"palBattleVictory","status":true,"description":"[v1.0] 仙剑98柔情版战斗胜利结算画面（获得经验值/打败敌人得N文钱）","parameters":{}},
@@ -30,7 +32,8 @@ var $plugins =
 {"name":"palBattleHotkey","status":true,"description":"[v1.0] 仙剑98柔情版原版快捷键（战斗 R重复/F自动施法/D防御/E使用/W投掷/Q逃跑/S状态/A围攻；地图 E道具/W装备/F仙术/S状态/Q退出）","parameters":{}},
 {"name":"palBattleConfuse","status":true,"description":"[v1.0] 仙剑98柔情版混乱状态攻击队友（fight.c 1308/1743/3448/3760）","parameters":{}},
 {"name":"palBattleSe","status":true,"description":"[v1.0] 仙剑98柔情版战斗音效（按 sdlpal fight.c 时机接入 sfxNNN）","parameters":{"volume":"90","muteDefaultSe":"true"}},
-{"name":"PAL98_Dialogue","status":true,"description":"[v2.0] 仙剑98柔情版 文字对话样式 | PAL98 Classic Dialogue System","parameters":{"FontSize":"48","LineHeight":"54","TitleColor":"#38c0a8","BodyColor":"#ffffff","ShadowOffsetX":"2","ShadowOffsetY":"2","FaceScale":"3","DialogueRegionHeight":"180","TopFaceX":"-66","TopFaceY":"-66","BottomFaceX":"-66","BottomFaceY":"-66","TopTextX":"-132","TopTextY":"0","BottomTextX":"0","BottomTextY":"66"}},
+{"name":"PAL98_Dialogue","status":true,"description":"[v2.0] 仙剑98柔情版 文字对话样式 | PAL98 Classic Dialogue System","parameters":{"FontSize":"48","LineHeight":"54","TitleColor":"#38c0a8","BodyColor":"#ffffff","ShadowOffsetX":"2","ShadowOffsetY":"2"}},
 {"name":"palShop","status":true,"description":"Chinese Paladin Shop UI","parameters":{}},
-{"name":"palExperience","status":true,"description":"","parameters":{}}
+{"name":"palExperience","status":true,"description":"","parameters":{}},
+{"name":"palHeroTriggers","status":true,"description":"[v1.1] 仙剑98柔情版战斗中队友阵亡和濒死脚本","parameters":{}}
 ];

@@ -18,7 +18,7 @@
  *    水灵珠→风雪冰天(29) 火灵珠→炼狱真火(36) 土灵珠→泰山压顶(41)
  *    圣灵珠→武神(57)。同穿多件时后扫描的装备覆盖先前的。
  *    默认合体技：李逍遥→合体气功(92) 赵灵儿→爆炸(87) 林月如→弦月斩1(45)
- *    阿奴→天女散花(61,毒系群体) 巫后→爆炸蛊(80) 盖罗娇→天女散花(61)。
+ *    阿奴→天女散花(61,毒系群体) 巫后→爆炸蛊(80) 盖罗娇→爆炸(87)，续传模式为天女散花(61)。
  * 2. 指令盘（uibattle.c 811-817）：原版十字键位 上=攻击 左=仙术
  *    右=合体 下=杂项。本工程四按钮：右=合体、下=杂项菜单
  *    （围攻/道具/防御/逃跑/状态，见 palBattleMisc.js）。
@@ -169,6 +169,10 @@
         if (data && data.note) {
             const dm = /<palCoop:\s*(\d+)>/i.exec(data.note);
             if (dm) id = Number(dm[1]);
+            if (actor.actorId() === 6 && !PalBattleCore.classicRole6) {
+                const sequel = /<palSequelCoop:\s*(\d+)>/i.exec(data.note);
+                if (sequel) id = Number(sequel[1]);
+            }
         }
         if (actor.equips) {
             for (const eq of actor.equips()) {
@@ -187,11 +191,12 @@
 
     // D9 参战者判定：原版 PAL_IsPlayerHealthy（fight.c 52-76）
     //   = 非濒死(hp >= min(100, mhp/5)) && 无 眠/乱/封/定/傀儡
-    //   ⚠ 第六项 kStatusPuppet（傀儡）本项目状态表里没有（States.json 无此状态），
-    //     无状态可查，故只列不判；其余五项与下面逐条一一对应。
+    // 状态 41 对应 kStatusPuppet。
     PalBattleCoop.isHealthy = function (a) {
         if (!a || !a.isAlive()) return false;
         if (a.hp < Math.min(100, Math.floor(a.mhp / 5))) return false; // 濒死
+        const puppet = $dataStates.find(s => s && /<palPuppet>/.test(s.note || ""));
+        if (puppet && a.isStateAffected(puppet.id)) return false;
         return !SLEEP_STATES.some(id => a.isStateAffected(id)) &&
             !CONFUSE_STATES.some(id => a.isStateAffected(id)) &&
             !PARA_STATES.some(id => a.isStateAffected(id)) &&
@@ -219,18 +224,32 @@
         return this.isHealthy(actor) && healthy.length > 1;
     };
 
+    // 合体技的代价是参战者 HP（wCostMP 语义），不是发动者 MP；MZ 的
+    // Game_Action.isValid() 会走 actor.canUse -> canPaySkillCost 把 MP 不够
+    // 的动作判死（原版 Classic 没有这项检查，且出手前另有健康人数复验）。
+    // 这里只对 _palCoop 动作放行；实际的人员/健康复验仍在 BattleManager.startAction。
+    const _palCoopIsValid = Game_Action.prototype.isValid;
+    Game_Action.prototype.isValid = function () {
+        if (this._palCoop) {
+            return !!this.item() && !!this.subject();
+        }
+        return _palCoopIsValid.call(this);
+    };
+
     //=============================================================================
     // 伤害：合力 = Σ(武力+灵力)/4，代入标准仙术公式（fight.c 3982-3995）
     //=============================================================================
 
-    PalBattleCoop.coopPower = function () {
+    PalBattleCoop.coopPower = function (action) {
         let str = 0;
-        for (const a of this.contributors()) str += a.atk + a.mat;
+        const list = (action && action._palCoopContributors) ||
+            this._activeContributors || this.contributors();
+        for (const a of list) str += a.atk + a.mat;
         return Math.floor(str / 4);
     };
 
-    PalBattleCoop.magicDamage = function (subject, target, pal) {
-        return PalBattleCore.magicDamage(subject, target, pal, this.coopPower());
+    PalBattleCoop.magicDamage = function (subject, target, pal, action) {
+        return PalBattleCore.magicDamage(subject, target, pal, this.coopPower(action));
     };
 
     const _makeDamageValue = Game_Action.prototype.makeDamageValue;
@@ -242,7 +261,7 @@
             // 与「斩魔刀」在 Magics.csv 里 wBaseDamage 就是 0，靠合力 Σ(武+灵)/4 打伤害。
             // 仅需排除 base 为负数的状态技（回梦/夺魂/鬼降的 -999 溢出值）。
             if (pal && this.item().damage.type === 1 && PalBattleCore.signedBase(pal) >= 0) {
-                return PalBattleCoop.magicDamage(this.subject(), target, pal);
+                return PalBattleCoop.magicDamage(this.subject(), target, pal, this);
             }
         }
         return _makeDamageValue.call(this, target, critical);
@@ -286,16 +305,27 @@
         if (action && action._palCoop && !PalBattleCoop.canUse(subject)) {
             PalBattleCoop.fallbackToAttack(subject, action);
         }
-        // ② 代价：全体参战者扣体力（fight.c 3954-3967，合体技不耗真气）
-        if (action && action._palCoop) PalBattleCoop.payCoopCost(action);
+        // ② 原版在动作真正执行前锁定 coopContributors（fight.c 3364-3379），
+        //    之后扣血、合力 Σ(攻+灵) 都用同一份名单；不能在扣血后按新的健康
+        //    状态重算，否则90/206被扣64后变26会把自己踢出合力（GPT 实测 63→21）。
+        if (action && action._palCoop) {
+            this._palThisTurnCoop = true;
+            action._palCoopContributors = PalBattleCoop.contributors();
+            PalBattleCoop.payCoopCost(action);
+        }
         _startAction.call(this);
     };
 
     // 全体参战者扣体力（数值=仙术真气消耗字段），每人保底1点，静默扣除不弹数字
     PalBattleCoop.payCoopCost = function (action) {
         const cost = action.item().mpCost || 0;
+        // 原版 g_Battle.coopContributors 在扣血前锁定，之后合力与演出都读它。
+        // 低于100/206的角色扣16后会掉到濒死，绝不能因此把自己从合力中删掉。
+        action._palCoopContributors = action._palCoopContributors || this.contributors();
+        this._activeContributors = action._palCoopContributors;
         if (cost <= 0) return;
-        for (const a of this.contributors()) {
+        const list = action._palCoopContributors;
+        for (const a of list) {
             a._hp = Math.max(1, a._hp - cost);
         }
         const scene = SceneManager._scene;
@@ -351,7 +381,7 @@
         if (COOP_START_SE && window.AudioManager) AudioManager.playSe(COOP_START_SE);
 
         // ---- 普通合体技：同步走位 + 从队尾向队首依次施法 ----
-        const members = this.contributors();
+        const members = action._palCoopContributors || this.contributors();
 
         // D9 站位编号：按【全体队员】顺序分配（fight.c 3898-3922 的 t++ 在 continue 之前，
         // 不健康的人也占一个号，只是原地不动）
@@ -467,7 +497,7 @@
         }
         action.setSkill(skillId);
         action._palCoop = true;
-        actor.setLastBattleSkill(skillId);
+        actor.setLastBattleSkill($dataSkills[skillId]);
         BattleManager._pendingPalCoop = true;
         {
             const sk = $dataSkills[skillId];
@@ -491,20 +521,9 @@
 
     const _sceneSelectNextCommand = Scene_Battle.prototype.selectNextCommand;
     Scene_Battle.prototype.selectNextCommand = function () {
-        // ⚠ 无论指令从哪条路来（指令盘右键 / R 重复 / F 自动施法），只要当前提交的
-        //   是这名角色的合体技，都要打上 _palCoop 标记 —— 否则 R 重复出的合体技
-        //   会按普通仙术结算（耗真气、普通公式、普通速度），还会被队友抢先行动
-        //（普通速度排不进行动队首；_palCoop 的 ×10 速度保证合体技第一个执行）。
-        // 原版等价物：fight.c 1417-1424 提交队列里扫到 CoopMagic 就跳过其余人。
-        const actor = BattleManager.actor();
+        // 同一技能可能既是可学仙术又是合体技。只认本次指令的类型。
         const action = BattleManager.inputtingAction();
-        if (actor && action && action.isSkill && action.isSkill() &&
-            !action._palCoop && PalBattleCoop.canUse(actor) &&
-            PalBattleCoop.skillOf(actor) === action.item().id) {
-            action._palCoop = true;
-            BattleManager._pendingPalCoop = true;
-        }
-        if (BattleManager._pendingPalCoop) {
+        if (BattleManager._pendingPalCoop && action?._palCoop) {
             BattleManager._palCoopConsumeAll = true;
             BattleManager._pendingPalCoop = false;
         }
@@ -526,7 +545,8 @@
 
     const _startTurn = BattleManager.startTurn;
     BattleManager.startTurn = function () {
-        this._palCoopConsumeAll = false; // 保险：回合开始时清标志
+        this._palCoopConsumeAll = false;
+        this._palThisTurnCoop = false;
         _startTurn.call(this);
     };
 
@@ -546,14 +566,15 @@
         action._palCoop = false;
         action.setAttack();              // 等价 kBattleActionAttack + wActionID = 0
         action.setTarget(-1);            // 目标位 -1 → 交给 validateTarget 自动挑活口
-        if (actor.setLastBattleSkill) actor.setLastBattleSkill(actor.attackSkillId());
+        if (actor.setLastBattleSkill) actor.setLastBattleSkill($dataSkills[actor.attackSkillId()]);
         console.log("[合体技] 出手前复验：健康人数 ≤ 1 → 回落普攻（fight.c 3374-3378）");
     };
 
     // 选敌取消后恢复指令盘（palBattleTarget 只兜底了 attack 分支）
     const _onEnemyCancel = Scene_Battle.prototype.onEnemyCancel;
     Scene_Battle.prototype.onEnemyCancel = function () {
-        BattleManager._pendingPalCoop = false; // 取消选敌则不再吞回合
+        if (BattleManager._pendingPalCoop) BattleManager.inputtingAction()?.clear();
+        BattleManager._pendingPalCoop = false;
         _onEnemyCancel.call(this);
         if (this._actorCommandWindow.currentSymbol() === "coop" &&
             this._actorCommandWindow.visible && !this._actorCommandWindow.active) {

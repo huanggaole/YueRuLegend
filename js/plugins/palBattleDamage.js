@@ -10,7 +10,7 @@
  *  位置  fight.c:640-641    敌人：数字顶端 = 敌人脚底 − 115（320 系）
  *        fight.c:670-671    玩家 HP −75；fight.c:695-696 玩家 MP −67
  *        水平：定长 5 位右对齐，每位宽 6px（ui.c:705-720），个位中心落在 battler 中心 +3px
- *        本工程 960×600 = PAL 320×200 ×3，故 k = Graphics.boxWidth/320 = 3（两轴同比例）。
+ *        本工程 960×600 = PAL 320×200 ×3，故 k = Graphics.width/320 = 3（两轴同比例）。
  *  同时  fight.c:619-653    PAL_BattleDisplayStatChange() 用【一个循环】把所有变化的敌我
  *        全部 ShowNum 掉 → 群体攻击的伤害数字是同一帧一起迸出，不是逐个。
  *        RMMZ 默认走 BattleManager.updateAction() 每帧 shift 一个目标 + 日志队列
@@ -68,7 +68,7 @@
         return [PAL98_DAMAGE.playerHp, PAL98_DAMAGE.playerMp];
     };
 
-    const k = () => Graphics.boxWidth / 320;  // 960×600 → 3（与 320×200 等比 ×3）
+    const k = () => (Graphics.width || Graphics.boxWidth) / 320;  // 960×600 → 3（与 320×200 等比 ×3）
 
     // 数字顶端相对 battler 脚底的竖直偏移（320 系）
     function topOffsetOf(battler, colorType) {
