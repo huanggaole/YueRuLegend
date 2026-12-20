@@ -35,5 +35,8 @@ var $plugins =
 {"name":"PAL98_Dialogue","status":true,"description":"[v2.0] 仙剑98柔情版 文字对话样式 | PAL98 Classic Dialogue System","parameters":{"FontSize":"48","LineHeight":"54","TitleColor":"#38c0a8","BodyColor":"#ffffff","ShadowOffsetX":"2","ShadowOffsetY":"2"}},
 {"name":"palShop","status":true,"description":"Chinese Paladin Shop UI","parameters":{}},
 {"name":"palExperience","status":true,"description":"","parameters":{}},
-{"name":"palHeroTriggers","status":true,"description":"[v1.1] 仙剑98柔情版战斗中队友阵亡和濒死脚本","parameters":{}}
+{"name":"palHeroTriggers","status":true,"description":"[v1.1] 仙剑98柔情版战斗中队友阵亡和濒死脚本","parameters":{}},
+{"name":"PalMapPose","status":true,"description":"[v1.0] 原版地图事件：选择行走图角色块/方向/帧（只设精灵显示状态）","parameters":{}},
+{"name":"PalMapMotion","status":true,"description":"PAL 等距地图的接触范围、原像素斜坡与并行走位","parameters":{}},
+{"name":"PalPrologueMovie","status":true,"description":"月如序章 · 三段影片覆盖画布时暂停 Map224 的后台绘制","parameters":{}}
 ];
